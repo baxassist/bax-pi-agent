@@ -1,0 +1,93 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import {execFileSync} from 'node:child_process';
+import {mkdtemp, readFile, rm, writeFile, symlink, stat} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {files} from '../project.js';
+import {materialize, taskContent} from '../conversation.js';
+import {Relay} from '../relay.js';
+import {Voice} from '../voice.js';
+
+test('index listing and read never open a symlink, secret, untracked or oversized file', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'bax-files-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  execFileSync('git', ['init', '-q', dir]);
+  for (const [name, text] of [
+    ['one', 'indexed'],
+    ['.env', 'not returned'],
+    ['big', 'x'.repeat(262145)],
+  ])
+    await writeFile(join(dir, name), text);
+  await symlink('.env', join(dir, 'link'));
+  execFileSync('git', ['-C', dir, 'add', '--', '.']);
+  await writeFile(join(dir, 'one'), 'uncommitted');
+  await writeFile(join(dir, 'other'), 'untracked');
+  assert.deepEqual((await files(dir)).paths, ['big', 'one']);
+  assert.equal((await files(dir, 'one')).text, 'indexed');
+  for (const name of ['big', 'link', '.env', 'other', '../one']) assert.ok((await files(dir, name)).error);
+});
+test('documents have private independent files; traversal and mixed invalid sets reject before writing', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'bax-doc-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const doc = {name: 'notes.txt', mime: 'text/plain', data: Buffer.from('test').toString('base64')};
+  const run = (attachments) => taskContent({rid: randomUUID(), text: 'read', attachments});
+  assert.throws(() => run([doc, {...doc, name: '../test'}]));
+  const parts = await materialize(run([doc, doc]), dir);
+  assert.notEqual(parts[1].text, parts[2].text);
+  for (const part of parts.slice(1)) {
+    const path = JSON.parse(part.text.slice(part.text.indexOf(': ') + 2));
+    assert.equal(await readFile(path, 'utf8'), 'test');
+    assert.equal((await stat(path)).mode & 0o777, 0o600);
+  }
+});
+test('a rejected or stale socket cannot accept tasks; fatal credential errors do not retry', () => {
+  const states = [],
+    frames = [];
+  let peer;
+  class Socket {
+    readyState = 1;
+    bufferedAmount = 0;
+    constructor() {
+      peer = this;
+    }
+    close() {
+      this.readyState = 3;
+      this.onclose?.();
+    }
+    send() {}
+  }
+  const link = new Relay(
+    {url: 'ws://localhost/agent', key_id: 'key', agent: 'a', secret: 'test'},
+    {},
+    {ready() {}, status: (s) => states.push(s), frame: (f) => frames.push(f)},
+    Socket
+  );
+  link.start();
+  const old = peer;
+  peer.onmessage({data: JSON.stringify({v: 1, type: 'error', code: 'wrong_engine'})});
+  assert.deepEqual(states, ['wrong_engine']);
+  assert.equal(link.send, undefined);
+  link.start();
+  old.onmessage({data: JSON.stringify({v: 1, type: 'run', text: 'not submitted'})});
+  link.stop();
+  assert.deepEqual(frames, []);
+});
+test('restored voice status never guesses completion or replays an unknown turn', () => {
+  const entries = [],
+    f = {rid: randomUUID(), client_id: randomUUID()};
+  f.voice_job_id = f.rid;
+  const voice = new Voice(
+    (customType, data) => entries.push({type: 'custom', customType, data}),
+    () => {}
+  );
+  assert.equal(voice.admit(f), true);
+  voice.start(f.client_id);
+  const turn = voice.lookup(f).turn_id;
+  assert.ok(turn);
+  voice.restore(entries);
+  assert.equal(voice.lookup(f).status, 'unknown');
+  assert.equal(voice.admit(f), false);
+  assert.equal(voice.lookup(f).turn_id, turn);
+});

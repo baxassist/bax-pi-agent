@@ -1,0 +1,8 @@
+Bax pi Agent
+
+The Bax v1 relay conventions follow Bax Codex Light and Bax Claude Code Lite
+(Apache License 2.0):
+https://github.com/baxassist/bax-codex-light
+https://github.com/baxassist/bax-claude-code-lite-agent
+
+pi and the development-only WebSocket test server are separate projects.
