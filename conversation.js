@@ -21,6 +21,8 @@ export const supports = [
   'session.status.get',
 ];
 export function message(entry, index, session) {
+  if (entry.type === 'custom' && entry.customType === 'bax.pi.update.notice' && typeof entry.data === 'string')
+    return {id:index+1, message_id:`pi:${session}:${entry.id}`, kind:'event', created_at:entry.timestamp, text:entry.data};
   const remote = entry.type === 'custom_message' && entry.customType === task;
   const m = remote ? entry : entry.type === 'message' ? entry.message : null;
   if (!m || (!remote && !['assistant', 'user'].includes(m.role))) return null;

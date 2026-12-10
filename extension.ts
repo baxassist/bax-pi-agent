@@ -9,6 +9,7 @@ import {bindingFile, load, parseRegistration, projectBindings, save, uuid} from 
 import {Voice} from './voice.js';
 import {materialize, message, page, supports, task, taskContent} from './conversation.js';
 import {files} from './project.js';
+import {updates} from './updates';
 
 type Reply = (type: string, fields: Record<string, unknown>) => unknown;
 const problem = (e: unknown) => (e instanceof Error ? e.message : 'Не удалось обработать данные.');
@@ -35,6 +36,12 @@ export default function (pi: ExtensionAPI) {
   const modelID = (m?: {provider: string; id: string}) => (m ? `${m.provider}/${m.id}` : '');
   const voice = new Voice((type: string, data: unknown) => pi.appendEntry(type, data), send);
   let failed = false;
+  let identity: {agent: string; install_id: string} | undefined;
+  const updater = updates(pi, manifest.version, {
+    busy: () => !!approval || !!(pending.size || questions.size || publications.size) || compacting,
+    binding: () => link?.send ? identity : undefined,
+    live,
+  });
   function stats() {
     const u = ctx.getContextUsage();
     send('stats', {
@@ -70,6 +77,7 @@ export default function (pi: ExtensionAPI) {
     pi.appendEntry('bax.pi.resolved', id);
     send('question.resolved', {question_id: id, delivery: 'accepted'});
     card(true);
+    updater.schedule(ctx);
     return true;
   }
   function live() {
@@ -227,10 +235,12 @@ export default function (pi: ExtensionAPI) {
             compacting = false;
             contextHistory(reply, f.rid);
             stats();
+            updater.schedule(ctx);
           },
           onError() {
             compacting = false;
             contextHistory(reply, f.rid, 'Не удалось сжать контекст.');
+            updater.schedule(ctx);
           },
         });
         return;
@@ -304,11 +314,13 @@ export default function (pi: ExtensionAPI) {
   function stop() {
     link?.stop();
     link = undefined;
+    identity = undefined;
     approval?.finish(false);
     for (const finish of publications.values()) finish({status: 'unknown'});
   }
   function connect(config: ReturnType<typeof parseRegistration> & {install_id: string}) {
     stop();
+    identity = {agent:config.agent, install_id:config.install_id};
     cursor = branch().length;
     link = new Relay(
       config,
@@ -318,7 +330,7 @@ export default function (pi: ExtensionAPI) {
           ctx.ui.setStatus('bax', `Бакс: ${s === 'ready' ? 'на связи' : s}`);
           if (s !== 'ready') approval?.finish(false);
         },
-        ready: selection,
+        ready() { selection(); updater.ready(ctx); },
         frame,
       }
     );
@@ -328,6 +340,7 @@ export default function (pi: ExtensionAPI) {
     ctx = c;
     session = c.sessionManager.getSessionId();
     restore();
+    updater.restore(c);
     if (!c.hasUI) return;
     file = await bindingFile(getAgentDir(), c.cwd, session);
     const v = await load(file);
@@ -383,7 +396,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand('bax-status', {
     description: 'Связь с Баксом без обращения к модели',
     handler: async (_, c) =>
-      c.ui.notify(`${link?.send ? 'Бакс на связи' : 'Нет связи с Баксом'} · ${session}`, 'info'),
+      c.ui.notify(`Бакс ${manifest.version} · ${link?.send ? 'на связи' : 'нет связи'} · ${session}`, 'info'),
   });
   pi.registerCommand('bax-disconnect', {
     description: 'Забыть привязку этого разговора',
@@ -501,6 +514,7 @@ export default function (pi: ExtensionAPI) {
     async execute() {
       return result({
         connected: !!link?.send,
+        loaded_version: manifest.version,
         thread_id: session,
         caller_thread_id: session,
         async_questions: [...questions.values()].map(({question_id, text}) => ({question_id, text})),
