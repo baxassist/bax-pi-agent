@@ -1,5 +1,7 @@
 import {createHash, randomUUID} from 'node:crypto';
 import {unlink} from 'node:fs/promises';
+import {dirname} from 'node:path';
+import {OwnerReader} from './owner-reader.js';
 import {getAgentDir, type ExtensionAPI, type ExtensionContext} from '@earendil-works/pi-coding-agent';
 import {getSupportedThinkingLevels} from '@earendil-works/pi-ai/models';
 import {Type} from 'typebox';
@@ -22,6 +24,8 @@ export default function (pi: ExtensionAPI) {
     session = '',
     file = '',
     link: Relay | undefined;
+  let reader: OwnerReader | undefined;
+  const connected = () => !!(link?.send || reader?.online);
   let compacting = false,
     gates = false,
     cursor = 0;
@@ -36,6 +40,7 @@ export default function (pi: ExtensionAPI) {
   const send = (type: string, fields: Record<string, any> = {}) => {
     if (type === 'status' && fields.state) reportedState = fields.state;
     view.observe(type, fields);
+    if (reader && ['delta', 'message', 'done', 'status'].includes(type)) return reader.live(type, fields);
     const sent = link?.send?.(type, {
       session,
       ...(runTrace && fields.turn_id && fields.turn_id === lastRun && {traceparent: runTrace}),
@@ -83,6 +88,9 @@ export default function (pi: ExtensionAPI) {
       agent_taken: 'агент занят другим разговором',
       key_claimed: 'регистрация закреплена за другой установкой',
       unauthorized: 'регистрация отклонена',
+      incompatible: 'работает координатор другой версии или режима; закончите прежнее подключение',
+      rejected: 'координатор не принял привязку разговора',
+      owner_unavailable: 'не удалось запустить локальный координатор',
       offline: 'нет соединения с релеем',
       connecting: 'подключение к релею',
     };
@@ -200,7 +208,7 @@ export default function (pi: ExtensionAPI) {
     return true;
   }
   function live() {
-    if (!link?.send) return;
+    if (!connected()) return;
     const entries = branch();
     if (cursor === entries.length) return;
     const duplicates = legacyCollisions(entries);
@@ -734,6 +742,8 @@ export default function (pi: ExtensionAPI) {
     invalidateBranch();
     void power?.close();
     power = undefined;
+    reader?.stop();
+    reader = undefined;
     link?.stop();
     link = undefined;
     identity = undefined;
@@ -742,11 +752,39 @@ export default function (pi: ExtensionAPI) {
     approval?.finish(false);
     for (const finish of publications.values()) finish({status: 'unknown'});
   }
-  function connect(config: ReturnType<typeof parseRegistration> & {install_id: string}) {
+  function connect(config: ReturnType<typeof parseRegistration> & {install_id: string; mode?: string}) {
     stop();
     identity = {agent: config.agent, install_id: config.install_id};
     relayState = 'connecting';
     cursor = branch().length;
+    if (config.mode === 'history') {
+      const entry = pi.getCommands().find((cmd) => cmd.name === 'bax-connect' && cmd.source === 'extension')
+        ?.sourceInfo?.path;
+      reader = new OwnerReader(
+        dirname(file),
+        config,
+        {path: ctx.cwd, agent_version: manifest.version, session_id: session, mode: 'history'},
+        entry ?? '',
+        {
+          title: () => pi.getSessionName() || `Разговор ${session.slice(0, 8)}`,
+          state,
+          status: (s: string) => {
+            relayState = s;
+            if (s === 'ready') lastReady = new Date().toISOString();
+            ctx.ui.setStatus('bax', `Бакс: ${s === 'ready' ? 'просмотр подключён' : s}`);
+          },
+          read: (f: any) =>
+            page(
+              branch(),
+              f.type === 'history' ? f.before : 0,
+              Number.isSafeInteger(f.limit) ? Math.min(100, Math.max(1, f.limit)) : 50,
+              session
+            ),
+        }
+      );
+      void reader.start();
+      return;
+    }
     power = new PowerGuard(process.platform, () => {
       if (power) send('power.settings', power.status());
     });
@@ -782,7 +820,8 @@ export default function (pi: ExtensionAPI) {
     updater.restore(c);
     if (!c.hasUI) return;
     file = await bindingFile(getAgentDir(), c.cwd, session);
-    const v = await load(file);
+    const observed = await load(file + '.history');
+    const v = observed ? {...observed, mode: 'history'} : await load(file);
     if (v) connect(v);
   });
   pi.on('session_shutdown', stop);
@@ -797,9 +836,14 @@ export default function (pi: ExtensionAPI) {
     instructionSources(e.systemPromptOptions);
   });
   pi.registerCommand('bax-connect', {
-    description: 'Подключить именно этот разговор к Баксу',
-    async handler(_, c) {
+    description: 'Подключить этот разговор к Баксу (history — только просмотр через координатор)',
+    async handler(args, c) {
       if (!c.hasUI || !file) return;
+      const mode = args.trim();
+      if (mode === 'history' && typeof process.getuid !== 'function')
+        return c.ui.notify('Просмотр нескольких окон требует системы с Unix-сокетами.', 'warning');
+      if (mode && mode !== 'history')
+        return c.ui.notify('Используйте /bax-connect или /bax-connect history.', 'warning');
       instructionSources(c.getSystemPromptOptions());
       const input = await c.ui.input('Вставьте регистрацию и адрес из Бакса (не в чат)');
       if (!input) return;
@@ -813,11 +857,13 @@ export default function (pi: ExtensionAPI) {
       if (
         !(await c.ui.confirm(
           'Подключить Бакс?',
-          `Владелец агента получит историю этой ветки и сможет ставить задачи с вашими правами pi. Релей: ${config.url}`
+          mode === 'history'
+            ? `Только просмотр: владелец агента увидит переписку и сможет переключаться между явно подключёнными окнами. Выполнение задач с телефона запрещено. Релей: ${config.url}`
+            : `Владелец агента получит историю этой ветки и сможет ставить задачи с вашими правами pi. Релей: ${config.url}`
         ))
       )
         return;
-      connect(await save(getAgentDir(), file, config));
+      connect(await save(getAgentDir(), file, mode === 'history' ? {...config, mode} : config));
     },
   });
   pi.registerCommand('bax-attach', {
@@ -830,11 +876,11 @@ export default function (pi: ExtensionAPI) {
         c.ui.notify('В этой папке пока нет регистрации. Используйте /bax-connect.', 'warning');
         return;
       }
-      const agent = await c.ui.select(
-        'Какому агенту открыть историю и инструменты этого разговора?',
-        bindings.map((v) => v.agent)
+      const labels = bindings.map(
+        (v) => `${v.agent} · ${v.mode === 'history' ? 'только просмотр' : 'история и инструменты'}`
       );
-      const config = bindings.find((v) => v.agent === agent);
+      const agent = await c.ui.select('Какому агенту открыть этот разговор?', labels);
+      const config = agent && bindings[labels.indexOf(agent)];
       if (config) connect(await save(getAgentDir(), file, config));
     },
   });
@@ -842,7 +888,7 @@ export default function (pi: ExtensionAPI) {
     description: 'Связь с Баксом без обращения к модели',
     handler: async (_, c) =>
       c.ui.notify(
-        `Бакс ${manifest.version} · ${link?.send ? 'на связи' : 'нет связи'} · ${session}${link?.send ? '' : ` · ${connectionText()}`}${lastReady ? ` · последнее соединение ${lastReady}` : ''}`,
+        `Бакс ${manifest.version} · ${reader?.online ? 'просмотр подключён' : link?.send ? 'на связи' : 'нет связи'} · ${session}${connected() ? '' : ` · ${connectionText()}`}${lastReady ? ` · последнее соединение ${lastReady}` : ''}`,
         'info'
       ),
   });
@@ -850,9 +896,10 @@ export default function (pi: ExtensionAPI) {
     description: 'Забыть привязку этого разговора',
     async handler(_, c) {
       if (!file) return;
+      const binding = reader ? file + '.history' : file;
       stop();
       try {
-        await unlink(file);
+        await unlink(binding);
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
       }
@@ -1075,7 +1122,8 @@ export default function (pi: ExtensionAPI) {
     parameters: Type.Object({}),
     async execute() {
       return result({
-        connected: !!link?.send,
+        connected: connected(),
+        readonly: !!reader,
         loaded_version: manifest.version,
         connection_state: connectionText(),
         last_connected_at: lastReady,

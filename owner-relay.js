@@ -8,7 +8,9 @@ export class OwnerRelay {
   #workers = new Map();
   #online = false;
   #selectionEpoch = 0;
-  constructor(owner, config, identity) {
+  #historyOnly;
+  constructor(owner, config, {mode, ...identity}) {
+    this.#historyOnly = mode === 'history';
     this.#owner = owner;
     this.#relay = new Relay(
       config,
@@ -32,6 +34,16 @@ export class OwnerRelay {
     }
     return {
       report: (state) => this.#owner.report(lease, state),
+      live: (type, fields) => {
+        if (
+          this.#workers.get(session)?.lease !== lease ||
+          this.#owner.list().selected !== session ||
+          !this.#historyOnly ||
+          !['delta', 'message', 'done', 'status'].includes(type)
+        )
+          return false;
+        return this.#relay.send?.(type, {...fields, v: 1, type, session});
+      },
       // Called only at a safe boundary by the addressed worker. Given to this worker only.
       claim: (kind) => this.#owner.claim(lease, kind),
       unconfirmed: (after) => this.#owner.unconfirmed(lease, after),
@@ -70,14 +82,28 @@ export class OwnerRelay {
     const {selected} = this.#owner.list();
     this.#relay.identity.session_id = selected;
     const row = this.#workers.get(selected);
+    if (this.#historyOnly)
+      this.#relay.send?.('caps', {
+        mode: 'project',
+        supports: ['sessions.list', 'session.select', 'history'],
+        live_sessions_only: true,
+        readonly: true,
+        readonly_reason: row
+          ? 'Просмотр подключённых разговоров pi. Задачи выполняются в терминале.'
+          : 'Выбранное окно pi закрыто. Выберите другой подключённый разговор.',
+      });
     this.#relay.send?.('session.changed', {
       session: selected,
       rid,
       title: row?.worker.title || 'Разговор pi',
     });
-    this.#relay.send?.('status', {session: selected, state: row ? row.worker.state() : 'offline'});
+    this.#relay.send?.('status', {
+      session: selected,
+      state: row ? row.worker.state() : this.#historyOnly ? 'ready' : 'offline',
+    });
   }
   async #onFrame(f, reply) {
+    if (f.type === 'error') return;
     const {selected, live} = this.#owner.list();
     const reject = (code, message) =>
       reply('error', {
@@ -115,11 +141,17 @@ export class OwnerRelay {
         return reject('stale_selection', 'Разговор изменился или недоступен.');
       this.#selectionEpoch++;
       this.#announce(f.rid);
+      if (this.#historyOnly) return this.#onFrame({type: 'history', session: f.session, rid: f.rid}, reply);
       return;
     }
     const session = f.session || (f.type === 'subscribe' ? selected : null);
     if (!session || session !== selected)
       return reject('stale_selection', 'Команда относится к другому разговору.');
+    if (this.#historyOnly) {
+      if (!['subscribe', 'history'].includes(f.type))
+        return reject('read_only', 'Включён просмотр разговоров. Команда не выполнялась.');
+      if (f.type === 'subscribe') this.#announce();
+    }
     const target = this.#workers.get(session);
     if (!target) return reject('agent_offline', 'Выбранное окно pi не подключено.');
     if (f.type === 'run') {
@@ -166,12 +198,13 @@ export class OwnerRelay {
     const epoch = this.#selectionEpoch;
     return target.worker.frame({...f, session}, (type, fields) => {
       if (
+        (this.#historyOnly && !['message', 'history.done', 'error'].includes(type)) ||
         this.#workers.get(session) !== target ||
         epoch !== this.#selectionEpoch ||
         this.#owner.list().selected !== session
       )
         return false;
-      return reply(type, {...fields, session});
+      return reply(type, {...fields, v: 1, type, session});
     });
   }
 }

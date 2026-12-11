@@ -52,9 +52,12 @@ export async function projectBindings(file) {
     throw e;
   }
   for (const entry of entries)
-    if (entry.isFile() && /^[a-f0-9]{64}\.json$/.test(entry.name)) {
+    if (entry.isFile() && /^[a-f0-9]{64}\.json(?:\.history)?$/.test(entry.name)) {
       const v = await load(join(dir, entry.name));
-      if (v && uuid.test(v.agent)) byAgent.set(v.agent, v);
+      if (v && uuid.test(v.agent)) {
+        const history = entry.name.endsWith('.history');
+        byAgent.set(`${v.agent}:${history}`, history ? {...v, mode: 'history'} : v);
+      }
     }
   return [...byAgent.values()];
 }
@@ -67,6 +70,11 @@ export async function load(file) {
   }
 }
 export async function save(root, file, config) {
+  // Older extensions must not mistake a view-only grant for permission to execute tasks.
+  const history = file + '.history';
+  if (await load(config.mode === 'history' ? file : history))
+    throw Error('Сначала отключите прежнюю привязку через /bax-disconnect.');
+  if (config.mode === 'history') file = history;
   const dir = join(root, 'bax-pi');
   await mkdir(dir, {recursive: true, mode: 0o700});
   // One stable install identity for all sessions. The exclusive create is the claim.

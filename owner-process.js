@@ -33,7 +33,11 @@ try {
   service = await listenOwner(
     directory,
     {...registration, install_id: config.install_id},
-    {path: identity.path, agent_version: identity.agent_version},
+    {
+      path: identity.path,
+      agent_version: identity.agent_version,
+      mode: identity.mode === 'history' ? 'history' : 'queue',
+    },
     stop
   );
   process.once('SIGTERM', stop);

@@ -1,81 +1,28 @@
 // Local POSIX worker transport. No TCP listener and no path or method dispatch from relay.
-import {createHash, createHmac, randomUUID, timingSafeEqual} from 'node:crypto';
-import {mkdir, lstat, chmod, realpath, unlink} from 'node:fs/promises';
+import {randomUUID, timingSafeEqual} from 'node:crypto';
+import {lstat, chmod, unlink, rmdir} from 'node:fs/promises';
+import {dirname} from 'node:path';
 import {createServer} from 'node:net';
 import {once} from 'node:events';
-import {join} from 'node:path';
+import {endpoint, proof, jsonWire} from './owner-wire.js';
+export {endpoint, proof, jsonWire};
 import {ProjectOwner} from './project-owner.js';
 import {OwnerRelay} from './owner-relay.js';
 import {taskContent} from './conversation.js';
 import {uuid} from './registration.js';
 
-// Keep AF_UNIX paths below the Darwin sun_path limit even in a deeply nested project.
-export async function endpoint(directory, config) {
-  const scope = JSON.stringify([
-    await realpath(directory),
-    config.agent,
-    config.key_id,
-    config.install_id,
-    config.url,
-  ]);
-  const dir = join(
-    '/tmp',
-    `bax-pi-${process.getuid()}-${createHash('sha256').update(scope).digest('hex').slice(0, 32)}`
-  );
-  await mkdir(dir, {recursive: true, mode: 0o700});
-  const st = await lstat(dir);
-  if (!st.isDirectory() || st.uid !== process.getuid() || (st.mode & 0o077) !== 0)
-    throw Error('Unsafe local socket directory');
-  return join(dir, 'owner.sock');
-}
-export function proof(secret, nonce, session) {
-  return createHmac('sha256', secret)
-    .update(JSON.stringify(['bax.pi.worker.v1', nonce, session]))
-    .digest('hex');
-}
-export function jsonWire(socket, receive) {
-  const limit = 16 * 1024 * 1024;
-  let parts = [],
-    size = 0;
-  socket.on('error', () => socket.destroy());
-  socket.on('data', (data) => {
-    try {
-      let i;
-      while ((i = data.indexOf(10)) >= 0) {
-        if (size + i > limit) throw Error();
-        const part = data.subarray(0, i),
-          line = size ? Buffer.concat([...parts, part], size + i) : part;
-        parts = [];
-        size = 0;
-        data = data.subarray(i + 1);
-        receive(JSON.parse(line.toString('utf8')));
-      }
-      if (size + data.length > limit || parts.length > 8192) throw Error();
-      if (data.length) {
-        parts.push(data);
-        size += data.length;
-      }
-    } catch {
-      socket.destroy();
-    }
-  });
-  return (value) => {
-    if (socket.destroyed || !socket.writable) return false;
-    const line = JSON.stringify(value) + '\n';
-    if (Buffer.byteLength(line) + socket.writableLength > limit) {
-      socket.destroy();
-      return false;
-    }
-    socket.write(line);
-    return true;
-  };
-}
-
 // Called by the dedicated local process; do not bind until this process has won the OS lock.
 export async function listenOwner(directory, config, identity, onIdle = () => {}) {
-  const path = await endpoint(directory, config);
   const owner = new ProjectOwner(directory, config),
     bridge = new OwnerRelay(owner, config, identity);
+  // Recreate the endpoint directory only after election: a previous owner may be exiting.
+  let path;
+  try {
+    path = await endpoint(directory, config);
+  } catch (e) {
+    owner.close();
+    throw e;
+  }
   let started = false,
     closed = false,
     firstWorkerTimeout;
@@ -89,23 +36,27 @@ export async function listenOwner(directory, config, identity, onIdle = () => {}
     const nonce = randomUUID(),
       pending = new Map();
     let handle,
-      turn = null;
+      turn = null,
+      readState = 'unknown';
+    const workerState = (s) => (['ready', 'busy', 'waiting'].includes(s) ? s : 'unknown');
     const timeout = setTimeout(() => socket.destroy(), 5000);
     const send = jsonWire(socket, (msg) => {
       if (!handle) {
         if (
           msg.op !== 'attach' ||
+          (msg.mode ?? 'queue') !== (identity.mode ?? 'queue') ||
           !uuid.test(msg.session) ||
           !/^[a-f0-9]{64}$/.test(msg.proof) ||
           !timingSafeEqual(
-            Buffer.from(proof(config.secret, nonce, msg.session), 'hex'),
+            Buffer.from(proof(config.secret, nonce, msg.session, msg.mode), 'hex'),
             Buffer.from(msg.proof, 'hex')
           )
         )
           throw Error();
+        readState = workerState(msg.state);
         handle = bridge.attach(msg.session, {
-          title: 'Разговор pi',
-          state: () => (turn ? 'busy' : 'ready'),
+          title: (typeof msg.title === 'string' && msg.title.trim().slice(0, 160)) || 'Разговор pi',
+          state: () => (identity.mode === 'history' ? readState : turn ? 'busy' : 'ready'),
           status: (s) => send({event: 'status', state: s}),
           prepare: (f) => {
             try {
@@ -145,7 +96,12 @@ export async function listenOwner(directory, config, identity, onIdle = () => {}
         return;
       }
       let result;
+      if (identity.mode === 'history' && !['reply', 'live'].includes(msg.op)) throw Error();
       switch (msg.op) {
+        case 'live':
+          if (msg.type === 'status') readState = workerState(msg.fields?.state);
+          result = handle.live(msg.type, msg.fields);
+          break;
         case 'report':
           handle.report(msg.state);
           turn = msg.state.turn;
@@ -185,7 +141,13 @@ export async function listenOwner(directory, config, identity, onIdle = () => {}
       handle?.detach();
       if (!closed && sockets.size === 0) onIdle();
     });
-    send({event: 'challenge', nonce});
+    send({
+      event: 'challenge',
+      nonce,
+      protocol: 2,
+      version: identity.agent_version,
+      mode: identity.mode ?? 'queue',
+    });
   });
   try {
     // Only the elected owner may remove an abandoned endpoint; never remove a regular file.
@@ -219,8 +181,17 @@ export async function listenOwner(directory, config, identity, onIdle = () => {}
       const exits = [...sockets].map((sock) => new Promise((resolve) => sock.once('close', resolve)));
       const stopped = new Promise((resolve) => server.close(resolve));
       for (const sock of sockets) sock.destroy();
-      await Promise.all([...exits, stopped]);
-      owner.close();
+      try {
+        await Promise.all([...exits, stopped]);
+        // rmdir only the empty private endpoint directory; never recursively clean a socket namespace.
+        try {
+          await rmdir(dirname(path));
+        } catch (e) {
+          if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(e.code)) throw e;
+        }
+      } finally {
+        owner.close();
+      }
     },
   };
 }

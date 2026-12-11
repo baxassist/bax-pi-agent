@@ -4,7 +4,7 @@ import {spawn} from 'node:child_process';
 import {createConnection} from 'node:net';
 import {randomUUID, randomBytes, createHmac} from 'node:crypto';
 import {once} from 'node:events';
-import {mkdtemp, rm, rmdir} from 'node:fs/promises';
+import {lstat, mkdtemp, rm} from 'node:fs/promises';
 import {join, dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {tmpdir} from 'node:os';
@@ -165,6 +165,6 @@ test('private socket owner: restart before pull, reconnect B then A, single HMAC
     for (const ws of server.clients) ws.terminate();
     await new Promise((r) => server.close(r));
     await rm(directory, {recursive: true, force: true});
-    await rmdir(dirname(path));
+    await assert.rejects(lstat(dirname(path)), {code: 'ENOENT'});
   }
 });
