@@ -1,0 +1,200 @@
+// Local coordinator only. The caller derives the directory from the trusted project + registration,
+// and the address from the registered worker, never from a model path or a text supplied by relay.
+import {createHash} from 'node:crypto';
+import {chmodSync, lstatSync, mkdirSync} from 'node:fs';
+import {join} from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
+
+const hash = (value) => createHash('sha256').update(value).digest('hex');
+const maxBytes = 24 * 1024 * 1024;
+const token = (s) => typeof s === 'string' && s.length > 0 && s.length <= 512;
+function routeKey({session, branch, executor, turn, kind}) {
+  if (
+    ![session, branch, executor].every(token) ||
+    !['next', 'correction'].includes(kind) ||
+    (kind === 'correction' ? !token(turn) : turn !== null)
+  )
+    throw Error('Incomplete queue address');
+  return JSON.stringify([session, branch, executor, kind, turn]);
+}
+
+// One DB per registration in an already private directory for this project. The queue is
+// NOT an archive. Before handing anything to a worker, commit a payload-free intent. A
+// crash on either side of that boundary is unambiguous: still queued OR never auto-replay.
+export class CoordinatorQueue {
+  #db;
+  #dir;
+  #owner;
+  constructor(parent, {agent, key_id, install_id, url}) {
+    if (![agent, key_id, install_id, url].every(token)) throw Error('Incomplete registration identity');
+    const dir = join(parent, 'queue-' + hash(JSON.stringify([agent, key_id, install_id, url])));
+    mkdirSync(dir, {mode: 0o700, recursive: true});
+    const stat = lstatSync(dir);
+    if (!stat.isDirectory() || stat.uid !== process.getuid() || stat.mode & 0o077)
+      throw Error('Queue directory is not private');
+    this.#dir = dir;
+    const file = join(dir, 'delivery.sqlite');
+    this.#db = new DatabaseSync(file);
+    try {
+      chmodSync(file, 0o600);
+      this.#db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA;
+        PRAGMA fullfsync=ON; PRAGMA secure_delete=ON;
+        CREATE TABLE IF NOT EXISTS project (id INTEGER PRIMARY KEY CHECK(id=1), selected TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS delivery (
+          seq INTEGER PRIMARY KEY, client TEXT UNIQUE NOT NULL, route TEXT NOT NULL, digest TEXT NOT NULL,
+          state TEXT NOT NULL CHECK(state IN ('queued','uncertain','accepted','rejected')),
+          payload BLOB, CHECK((payload IS NOT NULL) = (state='queued'))
+        ); CREATE INDEX IF NOT EXISTS waiting ON delivery(route, seq) WHERE state='queued';
+        CREATE INDEX IF NOT EXISTS outstanding ON delivery(route) WHERE state='uncertain';`);
+    } catch (e) {
+      this.#db.close();
+      throw e;
+    }
+  }
+  #transaction(work) {
+    const db = this.#db;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = work(db);
+      db.exec('COMMIT');
+      return result;
+    } catch (e) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+  // fingerprint only immutable task fields, not reconnection trace IDs or JSON object key order
+  enqueue(address, {client, text, attachments = [], voiceJob = null}) {
+    if (
+      !token(client) ||
+      typeof text !== 'string' ||
+      !Array.isArray(attachments) ||
+      (voiceJob !== null && !token(voiceJob))
+    )
+      throw Error('Invalid queue payload');
+    const route = routeKey(address);
+    const files = attachments.map(({name = null, mime, data}) => {
+      if ((name !== null && !token(name)) || !token(mime) || typeof data !== 'string')
+        throw Error('Invalid queued attachment');
+      return {name, mime, data};
+    });
+    const payload = Buffer.from(JSON.stringify({text, attachments: files, voiceJob}));
+    if (payload.length > maxBytes) throw Error('Queue payload too large');
+    const digest = hash(payload);
+    return this.#transaction((db) => {
+      const old = db.prepare('SELECT digest,route,state FROM delivery WHERE client=?').get(client);
+      if (old) {
+        if (old.digest !== digest) return 'conflict';
+        if (old.route === route) return old.state;
+        const [session, branch, executor] = JSON.parse(old.route);
+        if (session !== address.session || branch !== address.branch || executor !== address.executor)
+          return 'conflict';
+        // Retry after this worker moved on to a different turn: return the receipt, never
+        // replace its route or grant another claim. The first dispatch decision is final.
+        return old.state === 'queued' ? 'bound_elsewhere' : old.state;
+      }
+      const {n, bytes} = db
+        .prepare(
+          "SELECT count(*) n,coalesce(sum(length(payload)),0) bytes FROM delivery WHERE state='queued'"
+        )
+        .get();
+      if (n >= 32 || bytes + payload.length > maxBytes) return 'full';
+      db.prepare("INSERT INTO delivery(client,route,digest,state,payload) VALUES(?,?,?,'queued',?)").run(
+        client,
+        route,
+        digest,
+        payload
+      );
+      return 'queued';
+    });
+  }
+  // No fallback to a currently selected session/turn/account. If trusted executor identity
+  // is unavailable, the caller cannot make a claim. Just switching windows never dispatches.
+  take(address) {
+    const route = routeKey(address);
+    return this.#transaction((db) => {
+      // Do not overtake an unconfirmed dispatch. A disconnected worker can return a
+      // matching native receipt; until then leave later tasks intact in FIFO order.
+      if (db.prepare("SELECT 1 FROM delivery WHERE route=? AND state='uncertain' LIMIT 1").get(route))
+        return null;
+      const row = db
+        .prepare(
+          "SELECT seq,client,digest,payload FROM delivery WHERE state='queued' AND route=? ORDER BY seq LIMIT 1"
+        )
+        .get(route);
+      if (!row) return null;
+      const payload = JSON.parse(Buffer.from(row.payload).toString('utf8'));
+      db.prepare("UPDATE delivery SET state='uncertain',payload=NULL WHERE seq=?").run(row.seq);
+      return {client: row.client, digest: row.digest, ...payload};
+    });
+  }
+  unconfirmed({session, branch, executor}, after = 0) {
+    if (!Number.isSafeInteger(after) || after < 0) throw Error('Invalid reconciliation cursor');
+    // Never return text/attachments. Only a native receipt with this digest can settle it.
+    return this.#db
+      .prepare(
+        `SELECT seq,client,digest,route FROM delivery WHERE state='uncertain' AND seq>?
+      AND json_extract(route,'$[0]')=? AND json_extract(route,'$[1]')=? AND json_extract(route,'$[2]')=?
+      ORDER BY seq LIMIT 32`
+      )
+      .all(after, session, branch, executor)
+      .map(({seq, client, digest, route}) => {
+        const [, , , kind, turn] = JSON.parse(route);
+        return {seq, client, digest, address: {session, branch, executor, kind, turn}};
+      });
+  }
+  settle(address, client, digest, state) {
+    if (!['accepted', 'rejected'].includes(state)) throw Error('Invalid terminal receipt');
+    const changed = this.#db
+      .prepare(
+        "UPDATE delivery SET state=? WHERE route=? AND client=? AND digest=? AND state IN ('uncertain',?)"
+      )
+      .run(state, routeKey(address), client, digest, state);
+    return changed.changes === 1;
+  }
+  // A confirmed branch/turn invalidation must never expose an old correction to another turn.
+  discardQueued(address) {
+    return this.#db
+      .prepare("UPDATE delivery SET state='rejected',payload=NULL WHERE route=? AND state='queued'")
+      .run(routeKey(address)).changes;
+  }
+  retainVerified(session, branch, executor, turn) {
+    // The failed owner may never have seen the switch. Examine persisted addresses,
+    // not just the previous in-memory report. No payload reads and no uncertain → rejected.
+    const base = {session, branch, executor};
+    const next = routeKey({...base, kind: 'next', turn: null});
+    const correction = turn ? routeKey({...base, kind: 'correction', turn}) : next;
+    return this.#db
+      .prepare(
+        `UPDATE delivery SET state='rejected',payload=NULL WHERE state='queued'
+      AND json_extract(route,'$[0]')=? AND route NOT IN (?,?)`
+      )
+      .run(session, next, correction).changes;
+  }
+  ownProject() {
+    // The OS releases this file lock even on SIGKILL. No stale PID parsing/unlink race.
+    const file = join(this.#dir, 'owner.sqlite');
+    const lock = new DatabaseSync(file);
+    try {
+      chmodSync(file, 0o600);
+      lock.exec('BEGIN EXCLUSIVE');
+      this.#owner = lock;
+    } catch (e) {
+      lock.close();
+      throw e;
+    }
+  }
+  selected() {
+    return this.#db.prepare('SELECT selected FROM project WHERE id=1').get()?.selected ?? null;
+  }
+  select(session) {
+    this.#db.prepare('INSERT OR REPLACE INTO project(id,selected) VALUES(1,?)').run(session);
+  }
+  close() {
+    try {
+      this.#db.close();
+    } finally {
+      this.#owner?.close();
+    }
+  }
+}

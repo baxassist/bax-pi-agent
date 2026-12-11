@@ -1,0 +1,98 @@
+// Transport-independent lifetime: neither the currently selected window nor the first worker
+// owns the queue. Only the local worker may attest its executor/branch/turn and accept a task.
+// Relay and IPC adapters must authenticate their endpoints before invoking these methods.
+import {CoordinatorQueue} from './coordinator-queue.js';
+
+export class ProjectOwner {
+  #queue;
+  #workers = new Map();
+  #selected = null;
+  constructor(directory, registration) {
+    this.#queue = new CoordinatorQueue(directory, registration);
+    try {
+      this.#queue.ownProject();
+      this.#selected = this.#queue.selected();
+    } catch (e) {
+      this.#queue.close();
+      throw e;
+    }
+  }
+  attach(session) {
+    if (typeof session !== 'string' || !session.length || session.length > 512 || this.#workers.has(session))
+      throw Error('Session is already attached or invalid');
+    const lease = {session, route: null};
+    this.#workers.set(session, lease);
+    // Do not silently select a different conversation when one window is closed.
+    if (this.#selected === null) this.#select(session);
+    return lease;
+  }
+  #verify(lease) {
+    if (!lease || this.#workers.get(lease.session) !== lease) throw Error('Stale worker');
+  }
+  detach(lease) {
+    this.#verify(lease);
+    this.#workers.delete(lease.session);
+  }
+  list() {
+    return {selected: this.#selected, live: [...this.#workers.keys()]};
+  }
+  select(expected, session) {
+    if (this.#selected !== expected || !this.#workers.has(session)) return false;
+    this.#select(session);
+    return true;
+  }
+  #select(session) {
+    this.#queue.select(session);
+    this.#selected = session;
+  }
+  // executor is an opaque local account/provider/model identity, NOT a provider token or a
+  // model name. Null means identities cannot be compared: never make an old payload runnable.
+  report(lease, {branch, executor, turn}) {
+    this.#verify(lease);
+    lease.route = null;
+    if (executor && branch) {
+      this.#queue.retainVerified(lease.session, branch, executor, turn);
+      lease.route = {session: lease.session, branch, executor};
+    }
+    lease.turn = turn;
+  }
+  enqueue(session, kind, payload) {
+    if (session !== this.#selected) return 'stale_selection';
+    const lease = this.#workers.get(session);
+    if (!lease?.route) return 'unverified_worker';
+    if (kind === 'correction' && !lease.turn) return 'no_current_turn';
+    return this.#queue.enqueue(
+      {...lease.route, kind, turn: kind === 'correction' ? lease.turn : null},
+      payload
+    );
+  }
+  // The actual worker pulls only at a safe pi boundary. A foreground switch does not
+  // suspend B or give B the right to pull A's mail. Never redirect a failed transfer.
+  claim(lease, kind) {
+    this.#verify(lease);
+    if (!lease.route || (kind === 'correction' ? !lease.turn : lease.turn)) return null;
+    const address = {...lease.route, kind, turn: lease.turn};
+    const mail = this.#queue.take(address);
+    return mail && {...mail, address};
+  }
+  unconfirmed(lease, after) {
+    this.#verify(lease);
+    if (!lease.route) throw Error('Unverified worker');
+    return this.#queue.unconfirmed(lease.route, after);
+  }
+  settle(lease, {address, client, digest}, outcome) {
+    this.#verify(lease);
+    if (
+      !lease.route ||
+      address.session !== lease.session ||
+      address.executor !== lease.route.executor ||
+      address.branch !== lease.route.branch
+    )
+      return false;
+    return this.#queue.settle(address, client, digest, outcome);
+  }
+  close() {
+    this.#workers.clear();
+    this.#queue.close();
+  }
+}
