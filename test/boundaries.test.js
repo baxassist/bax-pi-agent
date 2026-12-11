@@ -2,13 +2,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
-import {mkdtemp, readFile, rm, writeFile, symlink, stat} from 'node:fs/promises';
+import {mkdtemp, mkdir, link, rename, readFile, rm, writeFile, symlink, stat} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {files} from '../project.js';
 import {materialize, taskContent} from '../conversation.js';
 import {Relay} from '../relay.js';
 import {Voice} from '../voice.js';
+import {PowerGuard} from '../power.js';
+
+test('unsupported power never starts a subprocess or claims a working assertion', async () => {
+  const p = new PowerGuard('linux');
+  assert.deepEqual(p.status(), {supported: false, enabled: false, active: false, error: ''});
+  assert.match((await p.set(true)).error, /только на macOS/);
+  assert.equal(p.status().active, false);
+  await p.close();
+});
 
 test('index listing and read never open a symlink, secret, untracked or oversized file', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'bax-files-'));
@@ -25,8 +34,21 @@ test('index listing and read never open a symlink, secret, untracked or oversize
   await writeFile(join(dir, 'one'), 'uncommitted');
   await writeFile(join(dir, 'other'), 'untracked');
   assert.deepEqual((await files(dir)).paths, ['big', 'one']);
-  assert.equal((await files(dir, 'one')).text, 'indexed');
-  for (const name of ['big', 'link', '.env', 'other', '../one']) assert.ok((await files(dir, name)).error);
+  assert.equal((await files(dir, 'one')).text, 'uncommitted');
+  assert.equal((await files(dir, 'one')).source, 'working_tree');
+  assert.equal((await files(dir, 'one', 'index')).text, 'indexed');
+  for (const name of ['big', 'link', '.env', 'other', '../one'])
+    for (const source of ['index', 'working_tree']) assert.ok((await files(dir, name, source)).error);
+  await mkdir(join(dir, 'nested'));
+  await writeFile(join(dir, 'nested', 'file'), 'indexed');
+  execFileSync('git', ['-C', dir, 'add', 'nested/file']);
+  await rename(join(dir, 'nested'), join(dir, 'private-dir'));
+  await symlink('private-dir', join(dir, 'nested'));
+  assert.ok((await files(dir, 'nested/file')).error);
+  assert.equal((await files(dir, 'nested/file', 'index')).text, 'indexed');
+  await rm(join(dir, 'one'));
+  await link(join(dir, '.env'), join(dir, 'one'));
+  assert.ok((await files(dir, 'one')).error);
 });
 test('documents have private independent files; traversal and mixed invalid sets reject before writing', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'bax-doc-'));

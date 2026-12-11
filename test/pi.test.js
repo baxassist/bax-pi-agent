@@ -4,7 +4,7 @@ import {mkdtemp, mkdir, writeFile, rm, stat} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {spawn} from 'node:child_process';
+import {execFileSync, spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {once} from 'node:events';
 import {randomUUID, createHmac} from 'node:crypto';
@@ -49,6 +49,45 @@ test('history pagination omits system prompts, reasoning and tool results', () =
     ['1']
   );
 });
+test('colliding timestamps, compaction, interrupted message and a branch keep independent IDs', () => {
+  const session = randomUUID(),
+    ts = 1730000000000;
+  const history = Array.from({length: 350}, (_, i) => ({
+    type: 'message',
+    id: `entry-${i}`,
+    message: {role: 'assistant', content: 'Ответ ' + i, timestamp: ts},
+    timestamp: new Date(ts).toISOString(),
+  }));
+  const stable = randomUUID(),
+    marker = {
+      type: 'custom',
+      customType: 'bax.pi.assistant.meta',
+      id: 'meta',
+      data: {message_id: stable, turn_id: 't', effort: 'low', timestamp: ts},
+    };
+  const tail = {
+    type: 'message',
+    id: 'partial',
+    parentId: marker.id,
+    message: {role: 'assistant', model: 'original', timestamp: ts, content: 'часть', stopReason: 'aborted'},
+  };
+  const a = [...history, marker, tail, {type: 'compaction', id: 'c'}],
+    b = [...history.slice(0, 200), marker, tail];
+  let before = 0,
+    rows = [];
+  for (;;) {
+    const batch = page(a, before, 23, session);
+    if (!batch.length) break;
+    rows = [...batch, ...rows];
+    before = batch[0].id;
+  }
+  assert.equal(rows.length, 351);
+  assert.equal(new Set(rows.map((r) => r.message_id)).size, 351);
+  for (const key of ['message_id', 'turn_id', 'created_at', 'model', 'effort', 'text'])
+    assert.equal(page(b, 0, 1, session)[0][key], rows.at(-1)[key]);
+  assert.equal(rows.at(-1).message_id, stable);
+  assert.equal(rows.at(-1).effort, 'low');
+});
 test('invalid attachments reject the whole task', () => {
   const f = {text: 'Hello', rid: randomUUID()};
   assert.throws(() => taskContent({...f, attachments: [{mime: 'image/png', data: 'AA=='}]}));
@@ -65,6 +104,11 @@ test(
       cwd = join(root, 'project');
     await mkdir(config);
     await mkdir(cwd);
+    await writeFile(join(cwd, 'AGENTS.md'), 'Instruction contents remain local to the model.');
+    execFileSync('git', ['init', '-q', cwd]);
+    await writeFile(join(cwd, 'notes.md'), 'из индекса');
+    execFileSync('git', ['-C', cwd, 'add', 'notes.md']);
+    await writeFile(join(cwd, 'notes.md'), 'текущая правка');
     const session = randomUUID(),
       rid = randomUUID(),
       received = [],
@@ -74,6 +118,18 @@ test(
       const chunks = [];
       for await (const part of req) chunks.push(part);
       requests.push(JSON.parse(Buffer.concat(chunks)));
+      if (
+        JSON.stringify(
+          requests
+            .at(-1)
+            .messages.filter((m) => m.role === 'user')
+            .at(-1)
+        ).includes('Стенд: отказ провайдера')
+      ) {
+        res.writeHead(400, {'Content-Type': 'application/json'});
+        res.end(JSON.stringify({error: {message: 'fixture rejection', type: 'invalid_request_error'}}));
+        return;
+      }
       res.writeHead(200, {'Content-Type': 'text/event-stream'});
       const sse = (delta, finish_reason = null) =>
         'data: ' +
@@ -90,7 +146,16 @@ test(
         res.end(sse({role: 'assistant', tool_calls: [call]}) + sse({}, 'tool_calls') + 'data: [DONE]\n\n');
         return;
       }
-      res.end(sse({role: 'assistant', content: 'Ответ стенда'}) + sse({}, 'stop') + 'data: [DONE]\n\n');
+      const finalInput = JSON.stringify(
+        requests
+          .at(-1)
+          .messages.filter((m) => m.role === 'user')
+          .at(-1)
+      );
+      const output = finalInput.includes('Новый ход после отмены')
+        ? 'Результат\\n![Готово](result.png)\\n![Нет файла](absent.png)'.replaceAll('\\n', '\n')
+        : 'Ответ стенда';
+      res.end(sse({role: 'assistant', content: output}) + sse({}, 'stop') + 'data: [DONE]\n\n');
     });
     http.listen(0, '127.0.0.1');
     await once(http, 'listening');
@@ -114,7 +179,10 @@ test(
             api: 'openai-completions',
             apiKey: 'synthetic',
             baseUrl: `http://127.0.0.1:${port}/v1`,
-            models: [{id: 'fixture', name: 'Fixture', reasoning: false, input: ['text', 'image']}],
+            models: [
+              {id: 'fixture', name: 'Fixture', reasoning: false, input: ['text', 'image']},
+              {id: 'other', name: 'Other fixture', reasoning: true},
+            ],
           },
         },
       })
@@ -127,39 +195,51 @@ test(
         received.push(f);
         if (f.type === 'hello') send('challenge', {nonce: 'synthetic', ts: 42});
         if (f.type === 'auth') send('ready', {agent: cfg.agent, user: 'owner'});
+        if (f.type === 'feed.publish') {
+          if (f.publication_key === 'refused')
+            send('feed.published', {rid: f.rid, published: false, reason: 'stream_disabled'});
+          else ws.terminate();
+        }
       });
     });
-    const child = spawn(
-      'pi',
-      [
-        '--agent-dir',
-        config,
-        '--session-id',
-        session,
-        '--offline',
-        '--mode',
-        'rpc',
-        '--no-extensions',
-        '--no-skills',
-        '-e',
-        fileURLToPath(new URL('../', import.meta.url)),
-        '--model',
-        'fixture/fixture',
-      ],
-      {cwd, env: {PATH: process.env.PATH, HOME: root, TERM: 'dumb'}, stdio: ['pipe', 'pipe', 'pipe']}
-    );
+    const launch = (resume) =>
+      spawn(
+        'pi',
+        [
+          '--agent-dir',
+          config,
+          resume ? '--session' : '--session-id',
+          session,
+          '--offline',
+          '--mode',
+          'rpc',
+          '--no-extensions',
+          '--no-skills',
+          '-e',
+          fileURLToPath(new URL('../', import.meta.url)),
+          ...(resume ? [] : ['--model', 'fixture/fixture']),
+        ],
+        {cwd, env: {PATH: process.env.PATH, HOME: root, TERM: 'dumb'}, stdio: ['pipe', 'pipe', 'pipe']}
+      );
+    let child = launch(false);
     const rpc = (f) => child.stdin.write(JSON.stringify(f) + '\n');
     const commands = [];
     createInterface({input: child.stdout}).on('line', (line) => {
       const e = JSON.parse(line);
       if (e.type === 'response') commands.push(e);
       if (e.type !== 'extension_ui_request') return;
-      if (e.method === 'input') rpc({type: 'extension_ui_response', id: e.id, value: pairing});
+      if (e.method === 'input')
+        rpc({
+          type: 'extension_ui_response',
+          id: e.id,
+          value: e.title === 'Когда?' ? 'Утром' : e.title.startsWith('Вставьте регистрацию') ? pairing : '',
+        });
+      if (e.method === 'select') rpc({type: 'extension_ui_response', id: e.id, value: e.options[0]});
       if (e.method === 'confirm') rpc({type: 'extension_ui_response', id: e.id, confirmed: true});
     });
     rpc({type: 'prompt', id: 'connect', message: '/bax-connect'});
     child.stderr.resume();
-    const exit = once(child, 'exit');
+    let exit = once(child, 'exit');
     t.after(async () => {
       if (child.exitCode === null && child.signalCode === null) child.kill();
       await exit;
@@ -323,14 +403,260 @@ test(
       text: 'Не переносить после отмены',
     });
     await after((f) => f.type === 'voice.queued' && f.rid === dropped);
-    send('cancel', {session, rid: randomUUID(), scope: 'turn'});
+    const setID = randomUUID();
+    send('model.set', {rid: setID, session, model: 'fixture/other', effort: 'low'});
+    const deferred = await after((f) => f.type === 'model.settings' && f.rid === setID);
+    assert.equal(deferred.pending, true);
+    assert.equal(deferred.current_model, 'fixture/fixture');
+    assert.equal(deferred.model, 'fixture/other');
+    const cancelID = randomUUID();
+    send('cancel', {session, rid: cancelID, scope: 'turn'});
     await after((f) => f.type === 'error' && f.delivery === 'rejected' && f.rid === dropped);
-    await after((f) => f.type === 'done' && f.status === 'interrupted');
+    const terminal = await after(
+      (f) => f.type === 'done' && f.rid === cancelID && f.status === 'interrupted'
+    );
+    const events = received.filter(
+      (f) => f.type === 'message' && f.kind === 'event' && f.turn_id === terminal.turn_id
+    );
+    assert.deepEqual(
+      events.map((f) => f.text),
+      ['Остановка запрошена. Результат ещё не подтверждён.', 'pi подтвердил остановку хода.']
+    );
+    await after(
+      (f) =>
+        f.type === 'model.settings' &&
+        !f.pending &&
+        f.current_model === 'fixture/other' &&
+        f.current_effort === 'low'
+    );
+    await writeFile(join(cwd, 'result.png'), Buffer.from(image, 'base64'));
     const finalRid = randomUUID();
     send('run', {session, rid: finalRid, text: 'Новый ход после отмены'});
     await after((f) => f.type === 'message' && f.rid === finalRid);
+    const output = await after(
+      (f) => f.type === 'message' && f.kind === 'assistant' && f.text.includes('![Готово]')
+    );
+    assert.equal(output.images[0].data, image);
+    assert.equal(output.images[0].url, 'result.png');
+    assert.ok(output.images[1].error);
+    assert.ok(
+      received.some(
+        (f) => f.type === 'delta' && f.message_id === output.message_id && f.turn_id === output.turn_id
+      )
+    );
+    const input = received.find((f) => f.type === 'message' && !f.history_rid && f.rid === correction);
+    assert.equal(input.images[0].data, image);
+    await writeFile(join(cwd, 'result.png'), 'Contents changed after turn');
     assert.ok(!JSON.stringify(requests).includes('Не переносить после отмены'));
     assert.ok(!received.some((f) => f.type === 'voice.accepted' && f.rid === dropped));
     assert.ok(!JSON.stringify(requests).includes(cfg.secret));
+    const failure = fresh(received.length);
+    send('run', {session, rid: randomUUID(), text: 'Стенд: отказ провайдера'});
+    await failure((f) => f.type === 'done' && f.status === 'failed');
+    const rx = randomUUID();
+    send('subscribe', {session, rid: rx});
+    const failedView = (await failure((f) => f.type === 'history.done' && f.history_rid === rx)).view;
+    assert.ok(
+      failedView.failures.some((f) => f.operation === 'turn' && f.code === 'provider_error' && f.turn_id)
+    );
+    const grouped = fresh(received.length),
+      groupRun = randomUUID();
+    nextTool = {
+      name: 'bax_ask',
+      arguments: JSON.stringify({
+        questions: [
+          {text: 'Где?', options: ['Дома']},
+          {text: 'Когда?', options: ['Утром']},
+        ],
+      }),
+    };
+    send('run', {session, rid: groupRun, text: 'Группа вопросов'});
+    const one = await grouped((f) => f.type === 'question' && f.text === 'Где?');
+    await grouped((f) => f.type === 'done');
+    const atGroup = requests.length;
+    send('answer', {
+      session,
+      rid: randomUUID(),
+      question_id: one.question_id,
+      verdict: 'choice',
+      option: 'Дома',
+    });
+    const two = await grouped(
+      (f) => f.type === 'question' && f.group_id === one.group_id && f.question_id !== one.question_id
+    );
+    assert.equal(two.replay, false);
+    assert.equal(requests.length, atGroup);
+    const checkView = randomUUID();
+    send('subscribe', {session, rid: checkView});
+    const beforeAnswer = (await grouped((f) => f.type === 'history.done' && f.history_rid === checkView))
+      .view;
+    assert.ok(!beforeAnswer.failures.some((f) => f.code === 'provider_error'));
+    assert.equal(beforeAnswer.question.question_id, two.question_id);
+    assert.ok(beforeAnswer.actions.includes('answer'));
+    rpc({type: 'prompt', message: '/bax-answer'});
+    await grouped((f) => f.type === 'question.resolved' && f.question_id === two.question_id);
+    await grouped(
+      (f) => f.type === 'message' && f.text?.includes('Где?\nОтвет: Дома\n\nКогда?\nОтвет: Утром')
+    );
+    assert.equal(requests.length, atGroup + 1);
+    const cleared = await grouped(
+      (f) => f.type === 'session.view' && f.view.revision > beforeAnswer.revision && !f.view.question
+    );
+    assert.equal(cleared.view.epoch, beforeAnswer.epoch);
+    assert.ok(!cleared.view.actions.includes('answer'));
+    for (const key of ['refused', 'lost']) {
+      const publications = fresh(received.length);
+      nextTool = {
+        name: 'bax_publish',
+        arguments: JSON.stringify({text: 'Синтетическая публикация', publication_key: key}),
+      };
+      send('run', {session, rid: randomUUID(), text: 'Проверь квитанцию Потока'});
+      const publication = await publications((f) => f.type === 'feed.publish');
+      assert.ok(publication.turn_id);
+      assert.match(publication.traceparent, /^00-[a-f0-9]{32}-[a-f0-9]{16}-01$/);
+      if (key === 'lost') await publications((f) => f.type === 'session.changed');
+      else await publications((f) => f.type === 'done');
+      const tools = requests.flatMap((r) => r.messages).filter((m) => m.role === 'tool');
+      assert.ok(
+        tools.some((m) => JSON.stringify(m).includes(key === 'refused' ? 'stream_disabled' : 'unknown'))
+      );
+      assert.equal(received.filter((f) => f.type === 'feed.publish' && f.publication_key === key).length, 1);
+    }
+    const power = async (type, fields = {}) => {
+      const rid = randomUUID();
+      send(type, {rid, ...fields});
+      return wait((f) => f.type === 'power.settings' && f.rid === rid);
+    };
+    assert.equal((await power('power.get')).active, false);
+    const interrupted = fresh(received.length),
+      lost = randomUUID(),
+      lostClient = randomUUID();
+    nextTool = {name: 'write', arguments: JSON.stringify({path: 'never-written.txt', content: 'no'})};
+    send('run', {session, rid: randomUUID(), text: 'Дождись разрешения перед перезапуском'});
+    await interrupted((f) => f.type === 'question' && f.kind === 'permission');
+    send('cancel', {session, rid: cancelID, scope: 'turn'});
+    await interrupted(
+      (f) =>
+        f.type === 'status' &&
+        f.rid === cancelID &&
+        f.cancel_result === 'interrupted' &&
+        f.cancel_turn === terminal.turn_id
+    );
+    const nextModel = randomUUID();
+    send('model.set', {session, rid: nextModel, model: 'fixture/fixture', effort: 'off'});
+    await interrupted(
+      (f) =>
+        f.type === 'model.settings' && f.rid === nextModel && f.pending && f.current_model === 'fixture/other'
+    );
+    const infoID = randomUUID();
+    send('session.status.get', {session, rid: infoID});
+    const info = await interrupted((f) => f.type === 'session.details' && f.rid === infoID);
+    assert.ok(info.instructions.some((p) => p.endsWith('/AGENTS.md')));
+    assert.ok(info.unavailable.includes('limits') && !info.limits);
+    assert.match(info.permissions, /не поддерживается/);
+    assert.match(info.approval_policy, /однократно/);
+    assert.ok(!JSON.stringify(received).includes('Instruction contents remain local to the model.'));
+    for (const [source, text] of [
+      ['index', 'из индекса'],
+      ['working_tree', 'текущая правка'],
+    ]) {
+      const rx = randomUUID();
+      send('files.read', {rid: rx, path: 'notes.md', source});
+      const row = await interrupted((f) => f.type === 'file.text' && f.rid === rx);
+      assert.equal(row.source, source);
+      assert.equal(row.text, text);
+    }
+    const lostFrame = {
+      session,
+      rid: lost,
+      voice_job_id: lost,
+      client_id: lostClient,
+      text: '/bax-next Незавершённая доставка',
+    };
+    send('run', lostFrame);
+    await interrupted((f) => f.type === 'voice.queued' && f.rid === lost);
+    if (process.platform === 'darwin') {
+      const assertions = () => execFileSync('/usr/bin/pmset', ['-g', 'assertions'], {encoding: 'utf8'});
+      async function guardPID() {
+        for (let i = 0; i < 100; i++) {
+          let matches = '';
+          try {
+            matches = execFileSync('/usr/bin/pgrep', ['-P', String(child.pid), '-x', 'caffeinate'], {
+              encoding: 'utf8',
+            }).trim();
+          } catch {}
+          if (
+            matches &&
+            new RegExp(`pid ${matches}\\(caffeinate\\).*PreventUserIdleSystemSleep`).test(assertions())
+          )
+            return Number(matches);
+          await delay(25);
+        }
+        assert.fail('Expected a real idle sleep assertion owned by this pi child');
+      }
+      assert.equal((await power('power.set', {keep_awake: true})).active, true);
+      const first = await guardPID();
+      assert.equal((await power('power.set', {keep_awake: false})).active, false);
+      assert.ok(!assertions().includes(`pid ${first}(caffeinate)`));
+      assert.equal((await power('power.set', {keep_awake: true})).active, true);
+      const guard = await guardPID();
+      child.kill('SIGKILL');
+      await exit;
+      for (let i = 0; i < 120 && assertions().includes(`pid ${guard}(caffeinate)`); i++) await delay(25);
+      assert.ok(!assertions().includes(`pid ${guard}(caffeinate)`), 'host death releases its own assertion');
+    } else {
+      assert.equal((await power('power.set', {keep_awake: true})).supported, false);
+      child.kill();
+      await exit;
+    }
+    const reopened = fresh(received.length),
+      count = requests.length;
+    child = launch(true);
+    exit = once(child, 'exit');
+    child.stdout.resume();
+    child.stderr.resume();
+    await reopened((f) => f.type === 'session.changed' && f.session === session);
+    await reopened(
+      (f) =>
+        f.type === 'model.settings' &&
+        !f.pending &&
+        f.current_model === 'fixture/fixture' &&
+        f.current_effort === 'off'
+    );
+    send('run', {rid, client_id: rid, session, text: 'Test request'});
+    await reopened((f) => f.type === 'run.received' && f.rid === rid);
+    send('run', {rid, client_id: rid, session, text: 'Changed after restart'});
+    await reopened((f) => f.type === 'error' && f.rid === rid && f.code === 'idempotency_conflict');
+    send('run', {rid: correction, client_id: correction, session, text: 'Поправка с фото', attachments: []});
+    await reopened((f) => f.type === 'error' && f.rid === correction && f.code === 'idempotency_conflict');
+    send('run', {
+      session,
+      rid: dropped,
+      voice_job_id: dropped,
+      client_id: droppedClient,
+      text: 'Не переносить после отмены',
+    });
+    await reopened((f) => f.type === 'error' && f.rid === dropped && f.delivery === 'rejected');
+    send('run', lostFrame);
+    await reopened((f) => f.type === 'error' && f.rid === lost && f.delivery === 'unknown');
+    const check = randomUUID();
+    send('history', {session, rid: check});
+    await reopened((f) => f.type === 'history.done' && f.history_rid === check);
+    assert.equal(received.filter((f) => f.history_rid === check && f.rid === rid).length, 1);
+    assert.equal(requests.length, count);
+    const reopenedImage = received.find((f) => f.history_rid === check && f.message_id === output.message_id);
+    assert.deepEqual(reopenedImage.images, output.images);
+    assert.equal(reopenedImage.created_at, output.created_at);
+    assert.deepEqual(
+      received.find((f) => f.history_rid === check && f.rid === correction).images,
+      input.images
+    );
+    for (const event of events)
+      assert.equal(
+        received.filter(
+          (f) => f.history_rid === check && f.message_id === event.message_id && f.text === event.text
+        ).length,
+        1
+      );
   }
 );

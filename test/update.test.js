@@ -54,6 +54,9 @@ for (const projectLocal of [false, true])
         'voice.js',
         'conversation.js',
         'project.js',
+        'power.js',
+        'pictures.js',
+        'view.js',
         '.gitignore',
       ])
         await copyFile(join(base, name), join(upstream, name));
@@ -128,7 +131,8 @@ for (const projectLocal of [false, true])
       await once(model, 'listening');
       const url = `127.0.0.1:${model.address().port}`,
         wss = new WebSocketServer({server: model});
-      let peer;
+      let peer,
+        rejectedNewSocket = false;
       t.after(() => {
         for (const socket of wss.clients) socket.terminate();
         wss.close();
@@ -148,6 +152,16 @@ for (const projectLocal of [false, true])
                 .update('n42' + key)
                 .digest('hex')
             );
+            if (
+              projectLocal &&
+              !rejectedNewSocket &&
+              frames.filter((f) => f.type === 'hello').at(-1)?.agent_version === '8.0.2'
+            ) {
+              rejectedNewSocket = true;
+              assert.ok(!notices.some((n) => n.includes('Бакс обновлён до 8.0.2')));
+              ws.terminate();
+              return;
+            }
             ws.send(JSON.stringify({v: 1, type: 'ready', agent}));
           }
         });
@@ -259,7 +273,7 @@ for (const projectLocal of [false, true])
       const hellos = frames.filter((f) => f.type === 'hello');
       assert.deepEqual(
         hellos.map((f) => f.agent_version),
-        ['8.0.1', '8.0.2']
+        projectLocal ? ['8.0.1', '8.0.2', '8.0.2'] : ['8.0.1', '8.0.2']
       );
       assert.ok(
         hellos.every(
@@ -322,6 +336,6 @@ for (const projectLocal of [false, true])
       await rename(upstream, upstream + '-offline');
       rpc('/bax-update');
       await wait(() => notice('Не удалось проверить'), 'offline failure');
-      assert.equal(frames.filter((f) => f.type === 'hello').length, 2);
+      assert.equal(frames.filter((f) => f.type === 'hello').length, hellos.length);
     }
   );

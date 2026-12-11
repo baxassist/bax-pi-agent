@@ -1,4 +1,4 @@
-import {randomUUID} from 'node:crypto';
+import {createHash, randomUUID} from 'node:crypto';
 import {unlink} from 'node:fs/promises';
 import {getAgentDir, type ExtensionAPI, type ExtensionContext} from '@earendil-works/pi-coding-agent';
 import {getSupportedThinkingLevels} from '@earendil-works/pi-ai/models';
@@ -7,8 +7,11 @@ import manifest from './package.json';
 import {Relay} from './relay.js';
 import {bindingFile, load, parseRegistration, projectBindings, save, uuid} from './registration.js';
 import {Voice} from './voice.js';
-import {materialize, message, page, supports, task, taskContent} from './conversation.js';
+import {legacyCollisions, materialize, message, page, supports, task, taskContent} from './conversation.js';
 import {files} from './project.js';
+import {PowerGuard} from './power.js';
+import {outputPictures} from './pictures.js';
+import {SessionView} from './view.js';
 import {updates} from './updates';
 
 type Reply = (type: string, fields: Record<string, unknown>) => unknown;
@@ -26,7 +29,26 @@ export default function (pi: ExtensionAPI) {
   const questions = new Map<string, any>(),
     pending = new Set<string>();
   const publications = new Map<string, (result: any) => void>();
-  const send = (type: string, fields = {}) => link?.send?.(type, {session, ...fields});
+  let view = new SessionView(),
+    viewEnabled = false,
+    reportedState = 'ready',
+    lastRun = '';
+  const send = (type: string, fields: Record<string, any> = {}) => {
+    if (type === 'status' && fields.state) reportedState = fields.state;
+    view.observe(type, fields);
+    const sent = link?.send?.(type, {
+      session,
+      ...(runTrace && fields.turn_id && fields.turn_id === lastRun && {traceparent: runTrace}),
+      ...fields,
+    });
+    if (
+      ['status', 'question', 'question.resolved', 'run.received', 'voice.accepted', 'error', 'done'].includes(
+        type
+      )
+    )
+      pushView();
+    return sent;
+  };
   const result = (value: unknown) => ({
     content: [{type: 'text' as const, text: JSON.stringify(value)}],
     details: undefined,
@@ -38,10 +60,95 @@ export default function (pi: ExtensionAPI) {
   let failed = false;
   let identity: {agent: string; install_id: string} | undefined;
   const updater = updates(pi, manifest.version, {
-    busy: () => !!approval || !!(pending.size || questions.size || publications.size) || compacting,
+    busy: () =>
+      changingModel ||
+      !!pendingChoice() ||
+      !!approval ||
+      !!(pending.size || questions.size || publications.size) ||
+      compacting,
     binding: () => (link?.send ? identity : undefined),
     live,
   });
+  let changingModel = false;
+  let instructions: string[] | undefined,
+    relayState = 'не подключён',
+    lastReady: string | undefined;
+  function instructionSources(options: {contextFiles?: {path: string}[]}) {
+    // Only host-supplied source names, never prompt contents, credentials or inferred limits.
+    instructions = options.contextFiles?.map((f) => f.path);
+  }
+  function connectionText() {
+    const reasons: Record<string, string> = {
+      agent_busy: 'другое окно уже подключено',
+      agent_taken: 'агент занят другим разговором',
+      key_claimed: 'регистрация закреплена за другой установкой',
+      unauthorized: 'регистрация отклонена',
+      offline: 'нет соединения с релеем',
+      connecting: 'подключение к релею',
+    };
+    return reasons[relayState] ?? relayState;
+  }
+  type Choice = {
+    agent: string;
+    install_id: string;
+    session: string;
+    model: string;
+    effort: ReturnType<typeof pi.getThinkingLevel>;
+    previous: string;
+  };
+  const models = () =>
+    ctx.scopedModels.length ? ctx.scopedModels.map((s) => s.model) : ctx.modelRegistry.getAvailable();
+  function pendingChoice() {
+    const e = branch()
+      .reverse()
+      .find((e) => e.type === 'custom' && e.customType === 'bax.pi.next-model');
+    const p = e?.type === 'custom' ? (e.data as Choice | undefined) : undefined;
+    return p && p.agent === identity?.agent && p.install_id === identity.install_id && p.session === session
+      ? p
+      : undefined;
+  }
+  function modelSettings(rid?: string, error?: string) {
+    const p = pendingChoice();
+    return {
+      rid,
+      error,
+      model: p?.model ?? modelID(ctx.model),
+      current_model: modelID(ctx.model),
+      effort: p?.effort ?? pi.getThinkingLevel(),
+      current_effort: pi.getThinkingLevel(),
+      pending: !!p,
+      models: models().map((m) => ({
+        model: modelID(m),
+        name: m.name,
+        efforts: getSupportedThinkingLevels(m),
+        default_effort: getSupportedThinkingLevels(m)[0],
+      })),
+    };
+  }
+  async function applyChoice() {
+    const p = pendingChoice();
+    if (!p || changingModel) return;
+    changingModel = true;
+    try {
+      const m = models().find((m) => modelID(m) === p.model);
+      if (
+        !m ||
+        ![p.previous, p.model].includes(modelID(ctx.model)) ||
+        !getSupportedThinkingLevels(m).includes(p.effort)
+      )
+        return 'Модель изменилась или недоступна. Выберите её заново.';
+      if (!(await pi.setModel(m))) return 'Для модели нет доступа.';
+      if (pendingChoice() !== p) return 'Разговор изменился. Настройка не подтверждена.';
+      pi.setThinkingLevel(p.effort);
+      if (modelID(ctx.model) !== p.model || pi.getThinkingLevel() !== p.effort)
+        return 'pi не подтвердил выбранную настройку.';
+    } catch {
+      return 'Не удалось применить модель. Проверьте доступ в pi.';
+    } finally {
+      if (pendingChoice() === p) pi.appendEntry('bax.pi.next-model', null);
+      changingModel = false;
+    }
+  }
   function stats() {
     const u = ctx.getContextUsage();
     send('stats', {
@@ -50,8 +157,10 @@ export default function (pi: ExtensionAPI) {
       context: u && {used: u.tokens, max: u.contextWindow},
     });
   }
+  const answerIntents = new Map<string, string>();
   function restore() {
     questions.clear();
+    answerIntents.clear();
     gates = false;
     voice.restore(branch());
     for (const e of branch())
@@ -65,35 +174,73 @@ export default function (pi: ExtensionAPI) {
           typeof e.data.question_id === 'string'
         )
           questions.set(e.data.question_id, e.data);
+        if (e.customType === 'bax.pi.group' && Array.isArray(e.data))
+          for (const q of e.data) if (uuid.test(q?.question_id)) questions.set(q.question_id, q);
+        if (e.customType === 'bax.pi.group.answer' && typeof (e.data as {id?: string})?.id === 'string')
+          questions.delete((e.data as {id: string}).id);
         if (e.customType === 'bax.pi.resolved' && typeof e.data === 'string') questions.delete(e.data);
       }
   }
+  const shown = new Set<string>();
   function card(replay = false) {
     const q = approval?.card ?? questions.values().next().value;
     if (q) {
       const {run: _owner, ...fields} = q;
-      send('question', {...fields, replay});
+      if (send('question', {...fields, replay: replay || shown.has(q.question_id)})) shown.add(q.question_id);
     }
   }
   function resolve(id: string) {
     if (!questions.delete(id)) return false;
+    answerIntents.delete(id);
     pi.appendEntry('bax.pi.resolved', id);
     send('question.resolved', {question_id: id, delivery: 'accepted'});
-    card(true);
+    shown.delete(id);
+    card();
     updater.schedule(ctx);
     return true;
   }
   function live() {
     if (!link?.send) return;
     const entries = branch();
+    if (cursor === entries.length) return;
+    const duplicates = legacyCollisions(entries);
     for (let i = cursor; i < entries.length; i++) {
-      const row = message(entries[i], i, session);
+      const row = message(entries[i], i, session, entries[i - 1], duplicates);
       if (row) send('message', row);
     }
     cursor = entries.length;
   }
+  let power: PowerGuard | undefined;
+  const capabilities = () => [
+    ...supports,
+    'session.view',
+    'power.get',
+    ...(power?.supported ? ['power.set'] : []),
+  ];
+  function snapshot(force = false) {
+    const raw = approval?.card ?? questions.values().next().value;
+    const q = raw ? {...raw} : null;
+    if (q) delete q.run;
+    return view.snapshot(
+      {
+        state: reportedState,
+        question: q,
+        supports: capabilities(),
+        run: runId,
+        queued: [...pending],
+        canRun: !changingModel && !compacting && pending.size < 32,
+      },
+      force
+    );
+  }
+  function pushView() {
+    if (viewEnabled && link?.send) {
+      const s = snapshot();
+      if (s) link.send('session.view', {session, view: s});
+    }
+  }
   function selection() {
-    send('caps', {mode: 'project', supports, remember: false, voice_jobs: true});
+    send('caps', {mode: 'project', supports: capabilities(), remember: false, voice_jobs: true});
     send('session.changed', {title: pi.getSessionName() || 'Разговор pi'});
     send('status', {state: state()});
     stats();
@@ -110,6 +257,7 @@ export default function (pi: ExtensionAPI) {
   }
   // A pi agent run can span several provider calls. Drafts are offered only at
   // the boundary of the captured run, never put in pi's unaddressed steer queue.
+  let cancel: {rid: string; run: string} | undefined;
   let runId = '',
     branchEpoch = 0;
   const nextPrefix = /^\/bax-next(?:\s+|$)/;
@@ -122,21 +270,36 @@ export default function (pi: ExtensionAPI) {
     model: string;
     size: number;
     proposed?: boolean;
+    trace?: string;
   };
+  // Store fingerprints, never a second transcript. A native intent without a
+  // matching message is indeterminate after restart: never resubmit on a guess.
+  const intents = new Map<string, string>();
   const corrections = new Map<string, Mail>(),
     later = new Map<string, Mail>();
   function canHold(size: number) {
     for (const list of [corrections, later]) for (const m of list.values()) size += m.size;
     return size <= 24 * 1024 * 1024;
   }
+  let runTrace = '';
   function details(m: Mail) {
-    return {rid: m.rid, ...(m.client && {voice_client: m.client}), ...(m.answer && {answer: m.answer})};
+    return {
+      rid: m.rid,
+      traceparent: m.trace,
+      digest: intents.get(m.rid),
+      ...(m.client && {voice_client: m.client}),
+      ...(m.answer && {answer: m.answer}),
+    };
   }
   function discard(
     m: Mail,
     reason = 'Ход изменился до доставки. Сообщение не перенесено в следующую задачу.'
   ) {
     pending.delete(m.rid);
+    const digest = intents.get(m.rid);
+    if (digest) pi.appendEntry('bax.pi.rejected', {rid: m.rid, digest, reason});
+    intents.delete(m.rid);
+    if (m.answer) answerIntents.delete(m.answer);
     if (m.client) voice.discard(m.client);
     send('error', {
       operation: m.answer ? 'answer' : 'run',
@@ -156,6 +319,7 @@ export default function (pi: ExtensionAPI) {
       if (!m || !m.proposed) continue;
       corrections.delete(m.rid);
       pending.delete(m.rid);
+      intents.delete(m.rid);
       if (m.answer) resolve(m.answer);
       if (m.client) voice.start(m.client, m.run);
       else send('run.received', {rid: m.rid});
@@ -178,7 +342,14 @@ export default function (pi: ExtensionAPI) {
     );
   }
   async function frame(f: any, reply: any) {
-    const respond = (type: string, fields = {}) => reply(type, {session, ...fields});
+    const respond = (type: string, fields: Record<string, any> = {}) => {
+      const sent = reply(type, {session, ...fields});
+      if (sent && ['run.received', 'voice.accepted', 'error'].includes(type)) {
+        view.observe(type, fields);
+        pushView();
+      }
+      return sent;
+    };
     const reject = (text: string, code = 'validation_error') =>
       respond('error', {
         rid: f.rid,
@@ -194,12 +365,16 @@ export default function (pi: ExtensionAPI) {
     }
     if (f.type === 'error') return;
     if (
-      (!['subscribe', 'files.list', 'files.read', 'skills.list'].includes(f.type) || f.session) &&
+      (!['subscribe', 'files.list', 'files.read', 'skills.list', 'power.get', 'power.set'].includes(f.type) ||
+        f.session) &&
       f.session !== session
     )
       return reject('Разговор изменился. Откройте его заново.');
     if (f.type === 'subscribe' || f.type === 'history') {
-      if (f.type === 'subscribe') selection();
+      if (f.type === 'subscribe') {
+        viewEnabled = true;
+        selection();
+      }
       const limit = Number.isSafeInteger(f.limit) ? Math.min(100, Math.max(1, f.limit)) : 50;
       const entries = branch();
       for (const row of page(entries, f.type === 'history' ? f.before : 0, limit, session))
@@ -208,7 +383,7 @@ export default function (pi: ExtensionAPI) {
         cursor = entries.length;
         card(true);
       }
-      respond('history.done', {history_rid: f.rid});
+      respond('history.done', {history_rid: f.rid, view: snapshot(true)});
       return;
     }
     switch (f.type) {
@@ -220,17 +395,74 @@ export default function (pi: ExtensionAPI) {
         } catch (e) {
           return reject(problem(e));
         }
-        if (!ctx.model) return reject('Сначала выберите модель в pi.');
-        if (
-          branch().some(
-            (e) =>
-              e.type === 'custom_message' &&
-              e.customType === task &&
-              (e.details as {rid?: string} | undefined)?.rid === f.rid
+        if (!f.voice_job_id && f.client_id !== undefined && f.client_id !== f.rid)
+          return reject('Идентификаторы запроса не совпадают.', 'idempotency_conflict');
+        const digest = createHash('sha256')
+          .update(
+            JSON.stringify([
+              identity?.agent,
+              session,
+              f.rid,
+              f.client_id ?? f.rid,
+              f.voice_job_id ?? null,
+              f.text,
+              (f.attachments ?? []).map((a: {mime: string; data: string; name?: string}) => [
+                a.mime,
+                a.name ?? null,
+                a.data,
+              ]),
+            ])
           )
-        )
-          return respond('run.received', {rid: f.rid});
-        if (pending.has(f.rid)) return;
+          .digest('hex');
+        const conflict = () =>
+          reject('С тем же идентификатором уже отправлены другие данные.', 'idempotency_conflict');
+        if (pending.has(f.rid)) {
+          if (intents.get(f.rid) !== digest) return conflict();
+          return;
+        }
+        const journal = ctx.sessionManager.getEntries().reverse();
+        const receipt = journal.find(
+          (e) =>
+            e.type === 'custom_message' &&
+            e.customType === task &&
+            (e.details as {rid?: string})?.rid === f.rid
+        );
+        if (receipt?.type === 'custom_message') {
+          const prior = (receipt.details as {digest?: string}).digest;
+          if (prior && prior !== digest) return conflict();
+          if (prior && !f.voice_job_id) return respond('run.received', {rid: f.rid});
+          if (prior && f.voice_job_id) {
+            const bound = voice.lookup(f);
+            if (bound.turn_id)
+              return respond('voice.accepted', {rid: f.rid, client_id: f.client_id, turn_id: bound.turn_id});
+          }
+          return respond('error', {
+            operation: 'run',
+            rid: f.rid,
+            code: 'delivery_uncertain',
+            delivery: 'unknown',
+            message: 'Старая квитанция не позволяет сверить данные. Повтор не запущен.',
+          });
+        }
+        const priorIntent = journal.find(
+          (e) =>
+            e.type === 'custom' &&
+            ['bax.pi.intent', 'bax.pi.rejected'].includes(e.customType) &&
+            (e.data as {rid?: string})?.rid === f.rid
+        );
+        if (priorIntent?.type === 'custom') {
+          if ((priorIntent.data as {digest: string}).digest !== digest) return conflict();
+          if (priorIntent.customType === 'bax.pi.rejected')
+            return reject((priorIntent.data as {reason: string}).reason, 'delivery_rejected');
+          return respond('error', {
+            operation: 'run',
+            rid: f.rid,
+            code: 'delivery_uncertain',
+            delivery: 'unknown',
+            message: 'Запрос уже поступал, но доставка не подтверждена. Повтор не запущен.',
+          });
+        }
+        if (!ctx.model) return reject('Сначала выберите модель в pi.');
         if (pending.size >= 32) return reject('Очередь pi заполнена.');
         const target = runId,
           model = modelID(ctx.model),
@@ -238,7 +470,7 @@ export default function (pi: ExtensionAPI) {
         const size =
           Buffer.byteLength(f.text) +
           (f.attachments ?? []).reduce((sum: number, a: {data: string}) => sum + a.data.length, 0);
-        if (compacting || (!target && (!ctx.isIdle() || pending.size)))
+        if (changingModel || compacting || (!target && (!ctx.isIdle() || pending.size)))
           return reject('Ход меняется. Проверьте состояние разговора.');
         if (f.voice_job_id) {
           try {
@@ -250,16 +482,24 @@ export default function (pi: ExtensionAPI) {
         const owner = link?.send,
           ownerLink = link;
         pending.add(f.rid);
+        intents.set(f.rid, digest);
         try {
+          pi.appendEntry('bax.pi.intent', {rid: f.rid, digest});
           const ready = await materialize(content, file + '.uploads');
           if (!owner || owner !== link?.send) {
             pending.delete(f.rid);
+            intents.delete(f.rid);
             if (f.voice_job_id && ownerLink === link) voice.discard(f.client_id);
             return;
           }
           const mail: Mail = {
             rid: f.rid,
             content: ready,
+            trace:
+              typeof f.traceparent === 'string' &&
+              /^00-(?!0{32}-)[a-f0-9]{32}-(?!0{16}-)[a-f0-9]{16}-[a-f0-9]{2}$/.test(f.traceparent)
+                ? f.traceparent
+                : undefined,
             client: f.voice_job_id ? f.client_id : undefined,
             run: target,
             model,
@@ -274,13 +514,24 @@ export default function (pi: ExtensionAPI) {
             return discard(mail);
           if (target && !canHold(size))
             return discard(mail, 'Очередь вложений заполнена. Сообщение не доставлено.');
-          if (target) (next ? later : corrections).set(mail.rid, mail);
-          else queue(mail.rid, ready, details(mail));
+          if (target) {
+            (next ? later : corrections).set(mail.rid, mail);
+            pushView();
+          } else queue(mail.rid, ready, details(mail));
         } catch {
           pending.delete(f.rid);
+          intents.delete(f.rid);
           if (f.voice_job_id) voice.discard(f.client_id);
           return reject('Не удалось передать вложение или задачу в pi.');
         }
+        return;
+      }
+      case 'power.get':
+      case 'power.set': {
+        const guard = power;
+        if (!guard) return reject('Разговор не подключён.');
+        const settings = f.type === 'power.get' ? guard.status() : await guard.set(f.keep_awake);
+        if (power === guard) respond('power.settings', {rid: f.rid, ...settings});
         return;
       }
       case 'voice.status':
@@ -295,8 +546,12 @@ export default function (pi: ExtensionAPI) {
           model: ctx.model?.id,
           effort: pi.getThinkingLevel(),
           thread_name: pi.getSessionName(),
-          approval_policy: gates ? 'Бакс: каждый инструмент' : 'Правила pi',
-          unavailable: ['account', 'limits'],
+          approval_policy: gates
+            ? 'Бакс: однократно для каждого инструмента'
+            : 'Дополнительные подтверждения Бакса выключены',
+          permissions: 'Права процесса pi. Песочница Codex не поддерживается.',
+          instructions,
+          unavailable: ['account', 'limits', ...(instructions ? [] : ['instructions'])],
         });
         stats();
         return;
@@ -309,10 +564,37 @@ export default function (pi: ExtensionAPI) {
             .map((c) => ({name: c.name.replace(/^skill:/, ''), description: c.description})),
         });
         return;
-      case 'cancel':
-        if (f.scope !== 'turn' || ctx.isIdle()) return reject('Нет активного хода pi.');
+      case 'cancel': {
+        const rid = f.rid ?? randomUUID(); // Older mobile clients omit the optional request ID.
+        if (f.scope !== 'turn' || !uuid.test(rid)) return reject('Нужны текущий ход и ID запроса отмены.');
+        const last = ctx.sessionManager
+          .getEntries()
+          .reverse()
+          .find(
+            (e) =>
+              e.type === 'custom' &&
+              e.customType === 'bax.pi.cancel' &&
+              (e.data as {rid?: string})?.rid === rid
+          );
+        if (last?.type === 'custom') {
+          const prior = last.data as {run: string; phase: string};
+          // A repeat may refer to another run or a prior process. Never emit a
+          // terminal frame for the *current* run and never issue a second abort.
+          return respond('status', {
+            state: state(),
+            rid: f.rid,
+            cancel_turn: prior.run,
+            cancel_result: prior.phase === 'requested' ? 'unknown' : prior.phase,
+          });
+        }
+        if (!runId || ctx.isIdle() || cancel || (f.expected_turn && f.expected_turn !== runId))
+          return reject('Нет такого активного хода или остановка уже запрошена.');
+        cancel = {rid, run: runId};
+        pi.appendEntry('bax.pi.cancel', {...cancel, phase: 'requested'});
+        live();
         ctx.abort();
         return;
+      }
       case 'context.get':
         contextHistory(reply, f.rid);
         return;
@@ -337,30 +619,27 @@ export default function (pi: ExtensionAPI) {
         return;
       case 'model.get':
       case 'model.set': {
-        const models = ctx.scopedModels.length
-          ? ctx.scopedModels.map((s) => s.model)
-          : ctx.modelRegistry.getAvailable();
+        let error: string | undefined;
         if (f.type === 'model.set') {
-          const m = models.find((m) => modelID(m) === f.model);
-          if (!ctx.isIdle() || !m || !getSupportedThinkingLevels(m).includes(f.effort))
+          const m = models().find((m) => modelID(m) === f.model);
+          if (
+            !identity ||
+            changingModel ||
+            compacting ||
+            !m ||
+            !getSupportedThinkingLevels(m).includes(f.effort)
+          )
             return reject('Модель или уровень рассуждения сейчас недоступны.');
-          if (!(await pi.setModel(m))) return reject('Для модели нет доступа.');
-          pi.setThinkingLevel(f.effort);
+          pi.appendEntry('bax.pi.next-model', {
+            ...identity,
+            session,
+            model: f.model,
+            effort: f.effort,
+            previous: modelID(ctx.model),
+          });
+          if (ctx.isIdle() && !runId) error = await applyChoice();
         }
-        respond('model.settings', {
-          rid: f.rid,
-          model: modelID(ctx.model),
-          current_model: modelID(ctx.model),
-          effort: pi.getThinkingLevel(),
-          current_effort: pi.getThinkingLevel(),
-          pending: false,
-          models: models.map((m) => ({
-            model: modelID(m),
-            name: m.name,
-            efforts: getSupportedThinkingLevels(m),
-            default_effort: getSupportedThinkingLevels(m)[0],
-          })),
-        });
+        respond('model.settings', modelSettings(f.rid, error));
         return;
       }
       case 'files.list':
@@ -369,11 +648,11 @@ export default function (pi: ExtensionAPI) {
         if (read && typeof f.path !== 'string') return reject('Нужен путь файла.');
         let data;
         try {
-          data = await files(ctx.cwd, read ? f.path : undefined);
+          data = await files(ctx.cwd, read ? f.path : undefined, f.source ?? 'working_tree');
         } catch {
           data = {paths: [], error: 'Индекс Git недоступен.'};
         }
-        respond(read ? 'file.text' : 'files', {path: f.path, ...data});
+        respond(read ? 'file.text' : 'files', {rid: f.rid, path: f.path, ...data});
         return;
       }
       case 'answer': {
@@ -396,9 +675,33 @@ export default function (pi: ExtensionAPI) {
         if (pending.size >= 32) return reject('Очередь pi заполнена.');
         if (runId && q.run !== runId)
           return reject('Вопрос относится к другому ходу. Дождитесь окончания текущей задачи.');
-        if ([...corrections.values()].some((m) => m.answer === q.question_id))
-          return reject('Ответ уже ожидает доставки.');
-        const content = `${q.text}\nОтвет: ${f.option}`;
+        if (answerIntents.has(q.question_id)) return reject('Ответ уже ожидает доставки.');
+        if (!runId && !ctx.isIdle()) return reject('Ход меняется. Ответ не отправлен.');
+        let content = `${q.text}\nОтвет: ${f.option}`;
+        if (q.group_id) {
+          const part = {group: q.group_id, id: q.question_id, index: q.index, content};
+          if (
+            [...questions.values()].some(
+              (other) => other.group_id === q.group_id && other.question_id !== q.question_id
+            )
+          ) {
+            pi.appendEntry('bax.pi.group.answer', part); // also closes exactly this card on restore
+            resolve(q.question_id);
+            return;
+          }
+          const previous = branch().flatMap((e) =>
+            e.type === 'custom' &&
+            e.customType === 'bax.pi.group.answer' &&
+            (e.data as typeof part)?.group === q.group_id
+              ? [e.data as typeof part]
+              : []
+          );
+          content = [...previous, part]
+            .sort((a, b) => a.index - b.index)
+            .map((p) => p.content)
+            .join('\n\n');
+        }
+        answerIntents.set(q.question_id, f.rid);
         if (runId) {
           pending.add(f.rid);
           corrections.set(f.rid, {
@@ -419,32 +722,52 @@ export default function (pi: ExtensionAPI) {
   }
   function invalidateBranch() {
     branchEpoch++;
+    lastRun = '';
+    viewEnabled = false;
+    view = new SessionView();
+    cancel = undefined;
     closeRun();
     for (const m of later.values()) discard(m);
     later.clear();
   }
   function stop() {
     invalidateBranch();
+    void power?.close();
+    power = undefined;
     link?.stop();
     link = undefined;
     identity = undefined;
+    relayState = 'не подключён';
+    lastReady = undefined;
     approval?.finish(false);
     for (const finish of publications.values()) finish({status: 'unknown'});
   }
   function connect(config: ReturnType<typeof parseRegistration> & {install_id: string}) {
     stop();
     identity = {agent: config.agent, install_id: config.install_id};
+    relayState = 'connecting';
     cursor = branch().length;
+    power = new PowerGuard(process.platform, () => {
+      if (power) send('power.settings', power.status());
+    });
     link = new Relay(
       config,
       {session_id: session, path: ctx.cwd, agent_version: manifest.version},
       {
         status(s: string) {
+          relayState = s;
+          if (s === 'ready') lastReady = new Date().toISOString();
           ctx.ui.setStatus('bax', `Бакс: ${s === 'ready' ? 'на связи' : s}`);
-          if (s !== 'ready') approval?.finish(false);
+          if (s !== 'ready') {
+            void power?.set(false);
+            approval?.finish(false);
+            for (const finish of publications.values()) finish({status: 'unknown'});
+          }
         },
-        ready() {
+        async ready() {
           selection();
+          if (ctx.isIdle() && pendingChoice())
+            send('model.settings', modelSettings(undefined, await applyChoice()));
           updater.ready(ctx);
         },
         frame,
@@ -470,10 +793,14 @@ export default function (pi: ExtensionAPI) {
     cursor = branch().length;
     if (link?.send) selection();
   });
+  pi.on('before_agent_start', (e) => {
+    instructionSources(e.systemPromptOptions);
+  });
   pi.registerCommand('bax-connect', {
     description: 'Подключить именно этот разговор к Баксу',
     async handler(_, c) {
       if (!c.hasUI || !file) return;
+      instructionSources(c.getSystemPromptOptions());
       const input = await c.ui.input('Вставьте регистрацию и адрес из Бакса (не в чат)');
       if (!input) return;
       let config;
@@ -497,6 +824,7 @@ export default function (pi: ExtensionAPI) {
     description: 'Выбрать регистрацию этого проекта без нового ключа',
     async handler(_, c) {
       if (!c.hasUI || !file) return;
+      instructionSources(c.getSystemPromptOptions());
       const bindings = await projectBindings(file);
       if (!bindings.length) {
         c.ui.notify('В этой папке пока нет регистрации. Используйте /bax-connect.', 'warning');
@@ -513,7 +841,10 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand('bax-status', {
     description: 'Связь с Баксом без обращения к модели',
     handler: async (_, c) =>
-      c.ui.notify(`Бакс ${manifest.version} · ${link?.send ? 'на связи' : 'нет связи'} · ${session}`, 'info'),
+      c.ui.notify(
+        `Бакс ${manifest.version} · ${link?.send ? 'на связи' : 'нет связи'} · ${session}${link?.send ? '' : ` · ${connectionText()}`}${lastReady ? ` · последнее соединение ${lastReady}` : ''}`,
+        'info'
+      ),
   });
   pi.registerCommand('bax-disconnect', {
     description: 'Забыть привязку этого разговора',
@@ -526,6 +857,33 @@ export default function (pi: ExtensionAPI) {
         if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
       }
       c.ui.setStatus('bax', undefined);
+    },
+  });
+  pi.registerCommand('bax-answer', {
+    description: 'Ответить в терминале на точный открытый вопрос (не разрешение инструмента)',
+    async handler(_, c) {
+      if (!c.hasUI) return;
+      const entries = [...questions.values()],
+        owner = identity,
+        thread = session;
+      if (!entries.length) {
+        c.ui.notify('Нет открытых вопросов Бакса.', 'info');
+        return;
+      }
+      const labels = entries.map((q, i) => `${i + 1}. ${q.text}`),
+        label = await c.ui.select('Вопрос Бакса', labels);
+      if (!label) return;
+      const q = entries[labels.indexOf(label)];
+      if (!q) return;
+      const option = await c.ui.input(q.text, q.options?.join(' / '));
+      if (!option?.trim() || owner !== identity || thread !== session || !questions.has(q.question_id))
+        return;
+      await frame(
+        {type: 'answer', session, rid: randomUUID(), question_id: q.question_id, verdict: 'choice', option},
+        (type: string, fields: any) => {
+          if (type === 'error') c.ui.notify(fields.message, 'error');
+        }
+      );
     },
   });
   pi.registerCommand('bax-approvals', {
@@ -575,7 +933,8 @@ export default function (pi: ExtensionAPI) {
         approval = undefined;
         send('question.resolved', {question_id: q.question_id, delivery: 'accepted'});
         send('status', {state: state()});
-        card(true);
+        shown.delete(q.question_id);
+        card();
         done(value);
       }
       approval = {card: q, finish};
@@ -586,27 +945,67 @@ export default function (pi: ExtensionAPI) {
     if (!allowed) return denied;
   });
   pi.on('agent_start', () => {
-    runId = randomUUID();
+    lastRun = runId = randomUUID();
+    runTrace = `00-${randomUUID().replaceAll('-', '')}-${randomUUID().replaceAll('-', '').slice(0, 16)}-01`;
+    view.start();
     failed = false;
     send('status', {state: 'busy'});
   });
+  let streaming: {message_id: string; turn_id: string; effort: string} | undefined;
   pi.on('message_start', (e) => {
     const m = e.message;
+    if (m.role === 'assistant' && identity)
+      streaming = {
+        message_id: `pi:${session}:a:${randomUUID()}`,
+        turn_id: runId,
+        effort: pi.getThinkingLevel(),
+      };
     if (m.role !== 'custom' || m.customType !== task) return;
-    const details = m.details as {rid?: string; answer?: string; voice_client?: string};
+    const details = m.details as {rid?: string; answer?: string; voice_client?: string; traceparent?: string};
+    if (details?.traceparent) runTrace = details.traceparent;
     if (!details?.rid || !uuid.test(details.rid)) return;
     pending.delete(details.rid);
+    intents.delete(details.rid);
     if (details.answer) resolve(details.answer);
     if (details.voice_client) voice.start(details.voice_client, runId || undefined);
     else send('run.received', {rid: details.rid});
   });
-  pi.on('message_end', (e) => {
-    if (e.message.role === 'assistant') failed = e.message.stopReason === 'error';
+  pi.on('message_end', async (e) => {
+    if (e.message.role !== 'assistant') return;
+    failed = e.message.stopReason === 'error';
+    const meta = streaming,
+      owner = identity;
+    streaming = undefined;
+    if (!meta || !owner) return;
+    const images = await outputPictures(ctx.cwd, e.message.content);
+    if (identity === owner)
+      pi.appendEntry('bax.pi.assistant.meta', {
+        ...meta,
+        timestamp: e.message.timestamp,
+        ...(images.length && {images}),
+      });
+  });
+  pi.on('tool_execution_start', (e) => {
+    if (runId) {
+      view.steps.push({tool: e.toolName, state: 'running', id: e.toolCallId});
+      if (view.steps.length > 12) view.steps.shift();
+      pushView();
+    }
+  });
+  pi.on('tool_execution_end', (e) => {
+    const step = view.steps.find((s) => s.id === e.toolCallId);
+    if (step) {
+      step.state = e.isError ? 'failed' : 'done';
+      pushView();
+    }
   });
   pi.on('message_update', (e) => {
     const d = e.assistantMessageEvent;
     if (d.type === 'text_delta')
-      send('delta', {message_id: `pi:${session}:a:${e.message.timestamp}`, chunk: d.delta});
+      send('delta', {
+        ...(streaming ?? {message_id: `pi:${session}:a:${e.message.timestamp}`}),
+        chunk: d.delta,
+      });
   });
   pi.on('turn_start', () => {
     reconcile();
@@ -636,17 +1035,26 @@ export default function (pi: ExtensionAPI) {
     if (drafts.length) return {entries: [...e.entries, ...drafts], continue: true};
   });
   pi.on('agent_end', closeRun);
-  pi.on('agent_settled', (e) => {
+  pi.on('agent_settled', async (e) => {
     live();
     const status = e.aborted ? 'interrupted' : failed ? 'failed' : 'completed';
+    if (cancel) {
+      pi.appendEntry('bax.pi.cancel', {...cancel, phase: status});
+      live();
+    }
     if (failed)
       send('error', {
         code: 'provider_error',
+        operation: 'turn',
+        turn_id: lastRun,
         message: 'pi не получил ответ модели. Проверьте сессию на компьютере.',
       });
-    if (!voice.finish(status)) send('done', {status});
+    if (!voice.finish(status))
+      send('done', {status, turn_id: lastRun, ...(cancel && {turn_id: cancel.run, rid: cancel.rid})});
+    cancel = undefined;
     send('status', {state: 'ready'});
     stats();
+    if (pendingChoice()) send('model.settings', modelSettings(undefined, await applyChoice()));
     for (const next of later.values()) {
       later.delete(next.rid);
       if (next.model !== modelID(ctx.model)) {
@@ -656,6 +1064,7 @@ export default function (pi: ExtensionAPI) {
       queue(next.rid, next.content, details(next));
       break;
     }
+    updater.schedule(ctx);
   });
   pi.on('model_select', stats);
   pi.on('thinking_level_select', stats);
@@ -668,6 +1077,8 @@ export default function (pi: ExtensionAPI) {
       return result({
         connected: !!link?.send,
         loaded_version: manifest.version,
+        connection_state: connectionText(),
+        last_connected_at: lastReady,
         thread_id: session,
         caller_thread_id: session,
         async_questions: [...questions.values()].map(({question_id, text}) => ({question_id, text})),
@@ -679,23 +1090,44 @@ export default function (pi: ExtensionAPI) {
     label: 'Вопрос в Баксе',
     description: 'Отправить асинхронный вопрос с вариантами на телефон.',
     parameters: Type.Object({
-      text: Type.String({minLength: 1, maxLength: 2000}),
-      options: Type.Array(Type.String({maxLength: 200}), {maxItems: 8}),
+      text: Type.Optional(Type.String({minLength: 1, maxLength: 2000})),
+      options: Type.Optional(Type.Array(Type.String({maxLength: 200}), {maxItems: 8})),
+      questions: Type.Optional(
+        Type.Array(
+          Type.Object({
+            text: Type.String({minLength: 1, maxLength: 2000}),
+            options: Type.Array(Type.String({maxLength: 200}), {maxItems: 8}),
+          }),
+          {minItems: 1, maxItems: 8}
+        )
+      ),
     }),
     async execute(_, p) {
-      if (!link?.send || questions.size >= 16) throw Error('Нет связи или очередь вопросов заполнена.');
-      const q = {
+      if ((p.questions && (p.text || p.options)) || (!p.questions && !p.text?.trim()))
+        throw Error('Нужен вопрос или группа вопросов.');
+      const rows = p.questions ?? [{text: p.text!, options: p.options ?? []}],
+        group = rows.length > 1 ? randomUUID() : undefined;
+      if (!link?.send || questions.size + rows.length > 16)
+        throw Error('Нет связи или очередь вопросов заполнена.');
+      const cards = rows.map(({text, options}, index) => ({
+        text,
+        options,
         question_id: randomUUID(),
         kind: 'choice',
         tool: 'bax_ask',
         run: runId,
         allow_custom_answer: true,
-        ...p,
-      };
-      pi.appendEntry('bax.pi.question', q);
-      questions.set(q.question_id, q);
-      if (questions.size === 1 && !approval) card();
-      return result({question_id: q.question_id});
+        ...(group && {group_id: group, index}),
+      }));
+      pi.appendEntry(group ? 'bax.pi.group' : 'bax.pi.question', group ? cards : cards[0]);
+      const first = questions.size === 0;
+      for (const q of cards) questions.set(q.question_id, q);
+      if (first && !approval) card();
+      return result(
+        group
+          ? {group_id: group, question_ids: cards.map((q) => q.question_id)}
+          : {question_id: cards[0].question_id}
+      );
     },
   });
   pi.registerTool({
@@ -718,17 +1150,46 @@ export default function (pi: ExtensionAPI) {
     }),
     async execute(_, p) {
       if (!link?.send) throw Error('Бакс не подключён.');
-      const rid = randomUUID();
+      const rid = randomUUID(),
+        turn_id = runId,
+        traceparent = runTrace,
+        owner = session;
       return result(
         await new Promise((done) => {
           const timer = setTimeout(() => finish({status: 'unknown'}), 10000);
-          function finish(v: unknown) {
+          function finish(v: {
+            published?: boolean;
+            duplicate?: boolean;
+            reason?: string;
+            event_id?: string;
+            status?: string;
+          }) {
             clearTimeout(timer);
-            publications.delete(rid);
-            done(v);
+            if (!publications.delete(rid)) return;
+            const status =
+              v.published === true ? 'published' : v.published === false ? 'rejected' : 'unknown';
+            const reason = [
+              'stream_disabled',
+              'publication_key_conflict',
+              'invalid_text',
+              'invalid_publication_key',
+            ].includes(v.reason ?? '')
+              ? v.reason
+              : undefined;
+            if (session === owner)
+              pi.appendEntry('bax.pi.feed.receipt', {rid, turn_id, traceparent, status, reason});
+            done({
+              status,
+              reason,
+              ...(status === 'published' && {
+                published: true,
+                duplicate: v.duplicate === true,
+                event_id: v.event_id,
+              }),
+            });
           }
           publications.set(rid, finish);
-          send('feed.publish', {rid, ...p});
+          if (!send('feed.publish', {rid, turn_id, traceparent, ...p})) finish({status: 'unknown'});
         })
       );
     },
