@@ -91,3 +91,29 @@ test('restored voice status never guesses completion or replays an unknown turn'
   assert.equal(voice.admit(f), false);
   assert.equal(voice.lookup(f).turn_id, turn);
 });
+test('two voice receipts in one native run settle together; one terminal frame', () => {
+  const frames = [],
+    entries = [],
+    turn = randomUUID();
+  const voice = new Voice(
+    (customType, data) => entries.push({type: 'custom', customType, data}),
+    (type, data) => frames.push({type, ...data})
+  );
+  const clients = [randomUUID(), randomUUID()];
+  for (const client_id of clients) {
+    const rid = randomUUID();
+    assert.ok(voice.admit({rid, voice_job_id: rid, client_id}));
+    voice.start(client_id, turn);
+  }
+  assert.ok(voice.finish('completed'));
+  assert.equal(voice.finish('completed'), false);
+  assert.equal(frames.filter((f) => f.type === 'done' && f.turn_id === turn).length, 1);
+  voice.restore(entries);
+  for (const client_id of clients)
+    assert.deepEqual(voice.lookup({rid: 'query', client_id}), {
+      rid: 'query',
+      client_id,
+      status: 'completed',
+      turn_id: turn,
+    });
+});

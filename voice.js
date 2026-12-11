@@ -31,21 +31,27 @@ export class Voice {
     this.send('voice.queued', {client_id: f.client_id, rid: f.rid});
     return true;
   }
-  start(client_id) {
+  discard(client_id) {
+    const prior = this.jobs.get(client_id);
+    if (prior?.status === 'queued') this.record({...prior, status: 'failed'});
+  }
+  /** @param {string} client_id @param {string} [turn_id] */
+  start(client_id, turn_id = randomUUID()) {
     const prior = this.jobs.get(client_id);
     if (prior?.status !== 'queued') return;
-    const job = {...prior, status: 'inProgress', turn_id: randomUUID()};
+    const job = {...prior, status: 'inProgress', turn_id};
     this.record(job);
     this.send('voice.accepted', {rid: job.job_id, client_id, turn_id: job.turn_id});
   }
   finish(status) {
+    const finished = new Set();
     for (const job of this.jobs.values())
       if (job.status === 'inProgress') {
         this.record({...job, status});
-        this.send('done', {status, turn_id: job.turn_id});
-        return true;
+        finished.add(job.turn_id);
       }
-    return false;
+    for (const turn_id of finished) this.send('done', {status, turn_id});
+    return finished.size > 0;
   }
   lookup(f) {
     const job = this.jobs.get(f.client_id);

@@ -39,7 +39,7 @@ export default function (pi: ExtensionAPI) {
   let identity: {agent: string; install_id: string} | undefined;
   const updater = updates(pi, manifest.version, {
     busy: () => !!approval || !!(pending.size || questions.size || publications.size) || compacting,
-    binding: () => link?.send ? identity : undefined,
+    binding: () => (link?.send ? identity : undefined),
     live,
   });
   function stats() {
@@ -70,7 +70,10 @@ export default function (pi: ExtensionAPI) {
   }
   function card(replay = false) {
     const q = approval?.card ?? questions.values().next().value;
-    if (q) send('question', {...q, replay});
+    if (q) {
+      const {run: _owner, ...fields} = q;
+      send('question', {...fields, replay});
+    }
   }
   function resolve(id: string) {
     if (!questions.delete(id)) return false;
@@ -104,6 +107,66 @@ export default function (pi: ExtensionAPI) {
         before: {used: e.tokensBefore, max: ctx.model?.contextWindow},
       }));
     reply('context.history', {session, rid, items, available: true, compacting, error});
+  }
+  // A pi agent run can span several provider calls. Drafts are offered only at
+  // the boundary of the captured run, never put in pi's unaddressed steer queue.
+  let runId = '',
+    branchEpoch = 0;
+  const nextPrefix = /^\/bax-next(?:\s+|$)/;
+  type Mail = {
+    rid: string;
+    content: any;
+    client?: string;
+    answer?: string;
+    run: string;
+    model: string;
+    size: number;
+    proposed?: boolean;
+  };
+  const corrections = new Map<string, Mail>(),
+    later = new Map<string, Mail>();
+  function canHold(size: number) {
+    for (const list of [corrections, later]) for (const m of list.values()) size += m.size;
+    return size <= 24 * 1024 * 1024;
+  }
+  function details(m: Mail) {
+    return {rid: m.rid, ...(m.client && {voice_client: m.client}), ...(m.answer && {answer: m.answer})};
+  }
+  function discard(
+    m: Mail,
+    reason = 'Ход изменился до доставки. Сообщение не перенесено в следующую задачу.'
+  ) {
+    pending.delete(m.rid);
+    if (m.client) voice.discard(m.client);
+    send('error', {
+      operation: m.answer ? 'answer' : 'run',
+      rid: m.rid,
+      question_id: m.answer,
+      delivery: 'rejected',
+      code: 'delivery_rejected',
+      message: reason,
+    });
+  }
+  function reconcile() {
+    if (![...corrections.values()].some((m) => m.proposed)) return;
+    for (const e of branch().reverse()) {
+      if (e.type !== 'custom_message' || e.customType !== task) continue;
+      const rid = (e.details as {rid?: string})?.rid;
+      const m = rid && corrections.get(rid);
+      if (!m || !m.proposed) continue;
+      corrections.delete(m.rid);
+      pending.delete(m.rid);
+      if (m.answer) resolve(m.answer);
+      if (m.client) voice.start(m.client, m.run);
+      else send('run.received', {rid: m.rid});
+      if (!corrections.size) break;
+    }
+  }
+  function closeRun() {
+    reconcile();
+    for (const m of corrections.values()) discard(m);
+    corrections.clear();
+    runId = '';
   }
   function queue(rid: string, content: any, details = {}) {
     pending.add(rid);
@@ -150,9 +213,10 @@ export default function (pi: ExtensionAPI) {
     }
     switch (f.type) {
       case 'run': {
+        const next = typeof f.text === 'string' && nextPrefix.test(f.text);
         let content;
         try {
-          content = taskContent(f);
+          content = taskContent(next ? {...f, text: f.text.replace(nextPrefix, '')} : f);
         } catch (e) {
           return reject(problem(e));
         }
@@ -168,26 +232,53 @@ export default function (pi: ExtensionAPI) {
           return respond('run.received', {rid: f.rid});
         if (pending.has(f.rid)) return;
         if (pending.size >= 32) return reject('Очередь pi заполнена.');
+        const target = runId,
+          model = modelID(ctx.model),
+          epoch = branchEpoch;
+        const size =
+          Buffer.byteLength(f.text) +
+          (f.attachments ?? []).reduce((sum: number, a: {data: string}) => sum + a.data.length, 0);
+        if (compacting || (!target && (!ctx.isIdle() || pending.size)))
+          return reject('Ход меняется. Проверьте состояние разговора.');
         if (f.voice_job_id) {
-          if (!ctx.isIdle() || pending.size || compacting)
-            return reject('Разговор занят. Голосовая задача не запущена.');
           try {
             if (!voice.admit(f)) return;
           } catch (e) {
             return reject(problem(e));
           }
         }
-        const owner = link;
+        const owner = link?.send,
+          ownerLink = link;
         pending.add(f.rid);
         try {
           const ready = await materialize(content, file + '.uploads');
-          if (owner !== link || !link?.send) {
+          if (!owner || owner !== link?.send) {
             pending.delete(f.rid);
+            if (f.voice_job_id && ownerLink === link) voice.discard(f.client_id);
             return;
           }
-          queue(f.rid, ready, f.voice_job_id ? {voice_client: f.client_id} : {});
+          const mail: Mail = {
+            rid: f.rid,
+            content: ready,
+            client: f.voice_job_id ? f.client_id : undefined,
+            run: target,
+            model,
+            size,
+          };
+          if (
+            target !== runId ||
+            epoch !== branchEpoch ||
+            model !== modelID(ctx.model) ||
+            (!target && !ctx.isIdle())
+          )
+            return discard(mail);
+          if (target && !canHold(size))
+            return discard(mail, 'Очередь вложений заполнена. Сообщение не доставлено.');
+          if (target) (next ? later : corrections).set(mail.rid, mail);
+          else queue(mail.rid, ready, details(mail));
         } catch {
           pending.delete(f.rid);
+          if (f.voice_job_id) voice.discard(f.client_id);
           return reject('Не удалось передать вложение или задачу в pi.');
         }
         return;
@@ -287,8 +378,7 @@ export default function (pi: ExtensionAPI) {
       }
       case 'answer': {
         if (approval?.card.question_id === f.question_id && approval) {
-          if (f.remember || !['allow', 'deny'].includes(f.verdict))
-            return reject('Нужен однократный ответ.');
+          if (f.remember || !['allow', 'deny'].includes(f.verdict)) return reject('Нужен однократный ответ.');
           approval.finish(f.verdict === 'allow');
           return;
         }
@@ -304,14 +394,37 @@ export default function (pi: ExtensionAPI) {
           return reject('Нет такого открытого вопроса или ответа.');
         if (pending.has(f.rid)) return;
         if (pending.size >= 32) return reject('Очередь pi заполнена.');
-        queue(f.rid, `${q.text}\nОтвет: ${f.option}`, {answer: q.question_id});
+        if (runId && q.run !== runId)
+          return reject('Вопрос относится к другому ходу. Дождитесь окончания текущей задачи.');
+        if ([...corrections.values()].some((m) => m.answer === q.question_id))
+          return reject('Ответ уже ожидает доставки.');
+        const content = `${q.text}\nОтвет: ${f.option}`;
+        if (runId) {
+          pending.add(f.rid);
+          corrections.set(f.rid, {
+            rid: f.rid,
+            content,
+            answer: q.question_id,
+            run: runId,
+            model: modelID(ctx.model),
+            size: Buffer.byteLength(content),
+          });
+        } else if (ctx.isIdle()) queue(f.rid, content, {answer: q.question_id});
+        else return reject('Ход меняется. Ответ не отправлен.');
         return;
       }
       default:
         reject('Эта команда не поддерживается плагином pi.', 'unsupported');
     }
   }
+  function invalidateBranch() {
+    branchEpoch++;
+    closeRun();
+    for (const m of later.values()) discard(m);
+    later.clear();
+  }
   function stop() {
+    invalidateBranch();
     link?.stop();
     link = undefined;
     identity = undefined;
@@ -320,7 +433,7 @@ export default function (pi: ExtensionAPI) {
   }
   function connect(config: ReturnType<typeof parseRegistration> & {install_id: string}) {
     stop();
-    identity = {agent:config.agent, install_id:config.install_id};
+    identity = {agent: config.agent, install_id: config.install_id};
     cursor = branch().length;
     link = new Relay(
       config,
@@ -330,7 +443,10 @@ export default function (pi: ExtensionAPI) {
           ctx.ui.setStatus('bax', `Бакс: ${s === 'ready' ? 'на связи' : s}`);
           if (s !== 'ready') approval?.finish(false);
         },
-        ready() { selection(); updater.ready(ctx); },
+        ready() {
+          selection();
+          updater.ready(ctx);
+        },
         frame,
       }
     );
@@ -348,6 +464,7 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on('session_shutdown', stop);
   pi.on('session_tree', () => {
+    invalidateBranch();
     approval?.finish(false);
     restore();
     cursor = branch().length;
@@ -469,6 +586,7 @@ export default function (pi: ExtensionAPI) {
     if (!allowed) return denied;
   });
   pi.on('agent_start', () => {
+    runId = randomUUID();
     failed = false;
     send('status', {state: 'busy'});
   });
@@ -479,7 +597,7 @@ export default function (pi: ExtensionAPI) {
     if (!details?.rid || !uuid.test(details.rid)) return;
     pending.delete(details.rid);
     if (details.answer) resolve(details.answer);
-    if (details.voice_client) voice.start(details.voice_client);
+    if (details.voice_client) voice.start(details.voice_client, runId || undefined);
     else send('run.received', {rid: details.rid});
   });
   pi.on('message_end', (e) => {
@@ -490,8 +608,34 @@ export default function (pi: ExtensionAPI) {
     if (d.type === 'text_delta')
       send('delta', {message_id: `pi:${session}:a:${e.message.timestamp}`, chunk: d.delta});
   });
-  pi.on('turn_start', live);
-  pi.on('turn_end', live);
+  pi.on('turn_start', () => {
+    reconcile();
+    live();
+  });
+  pi.on('turn_end', (e) => {
+    reconcile();
+    live();
+    if (!runId || e.outcome !== 'completed' || ctx.signal?.aborted) return;
+    const drafts = [];
+    for (const m of corrections.values()) {
+      if (m.proposed || m.run !== runId) continue;
+      if (m.model !== modelID(ctx.model) || (m.answer && !questions.has(m.answer))) {
+        corrections.delete(m.rid);
+        discard(m);
+        continue;
+      }
+      m.proposed = true;
+      drafts.push({
+        type: 'custom_message' as const,
+        customType: task,
+        content: m.content,
+        display: true,
+        details: details(m),
+      });
+    }
+    if (drafts.length) return {entries: [...e.entries, ...drafts], continue: true};
+  });
+  pi.on('agent_end', closeRun);
   pi.on('agent_settled', (e) => {
     live();
     const status = e.aborted ? 'interrupted' : failed ? 'failed' : 'completed';
@@ -503,6 +647,15 @@ export default function (pi: ExtensionAPI) {
     if (!voice.finish(status)) send('done', {status});
     send('status', {state: 'ready'});
     stats();
+    for (const next of later.values()) {
+      later.delete(next.rid);
+      if (next.model !== modelID(ctx.model)) {
+        discard(next, 'Модель изменилась. Отдельная задача не запущена.');
+        continue;
+      }
+      queue(next.rid, next.content, details(next));
+      break;
+    }
   });
   pi.on('model_select', stats);
   pi.on('thinking_level_select', stats);
@@ -535,6 +688,7 @@ export default function (pi: ExtensionAPI) {
         question_id: randomUUID(),
         kind: 'choice',
         tool: 'bax_ask',
+        run: runId,
         allow_custom_answer: true,
         ...p,
       };
