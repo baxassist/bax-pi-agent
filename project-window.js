@@ -13,6 +13,7 @@ export class ProjectWindow {
   #route;
   #branch;
   #guard;
+  #requestHeaders;
   #proofs = new Set();
   online = false;
   verified = false;
@@ -153,7 +154,7 @@ export class ProjectWindow {
     void this.#pump?.wake();
   }
   settled() {
-    this.#guard = undefined;
+    this.#guard = this.#requestHeaders = undefined;
     this.#proofs.clear();
     void this.#pump?.settled();
   }
@@ -165,6 +166,19 @@ export class ProjectWindow {
       else this.#guard ??= next;
       this.#proofs.add(details.coordinator_receipt);
     }
+  }
+  inspectHeaders(headers, ctx) {
+    if (!this.#guard) return;
+    // pi runs header hooks in registration order. Check again at the payload hook,
+    // after the transport has constructed its client from the final shared headers.
+    // Never log, copy or persist the credentials; the SDK owns this object.
+    this.#requestHeaders = new WeakRef(headers);
+    this.guardRequest(headers, ctx);
+  }
+  beforePayload(ctx) {
+    const headers = this.#requestHeaders?.deref();
+    this.#requestHeaders = undefined;
+    if (!ctx.signal?.aborted) this.guardRequest(headers, ctx);
   }
   guardRequest(headers, ctx) {
     if (
@@ -190,6 +204,7 @@ export class ProjectWindow {
   }
   stop() {
     this.online = this.verified = false;
+    this.#requestHeaders = undefined;
     this.#controller.abort();
     this.#pump?.close();
     this.#worker?.close();

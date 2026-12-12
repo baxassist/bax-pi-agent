@@ -911,6 +911,7 @@ var ProjectWindow = class {
   #route;
   #branch;
   #guard;
+  #requestHeaders;
   #proofs = /* @__PURE__ */ new Set();
   online = false;
   verified = false;
@@ -1040,7 +1041,7 @@ var ProjectWindow = class {
     void this.#pump?.wake();
   }
   settled() {
-    this.#guard = void 0;
+    this.#guard = this.#requestHeaders = void 0;
     this.#proofs.clear();
     void this.#pump?.settled();
   }
@@ -1052,6 +1053,16 @@ var ProjectWindow = class {
       else this.#guard ??= next;
       this.#proofs.add(details.coordinator_receipt);
     }
+  }
+  inspectHeaders(headers, ctx) {
+    if (!this.#guard) return;
+    this.#requestHeaders = new WeakRef(headers);
+    this.guardRequest(headers, ctx);
+  }
+  beforePayload(ctx) {
+    const headers = this.#requestHeaders?.deref();
+    this.#requestHeaders = void 0;
+    if (!ctx.signal?.aborted) this.guardRequest(headers, ctx);
   }
   guardRequest(headers, ctx) {
     if (this.#guard && (this.#controller.signal.aborted || this.#guard.branch !== this.#branch || !this.#guard.executor || requestExecutor(this.config.secret, ctx, headers) !== this.#guard.executor)) {
@@ -1071,6 +1082,7 @@ var ProjectWindow = class {
   }
   stop() {
     this.online = this.verified = false;
+    this.#requestHeaders = void 0;
     this.#controller.abort();
     this.#pump?.close();
     this.#worker?.close();
@@ -1194,7 +1206,7 @@ import { Type as Type2 } from "typebox";
 // package.json
 var package_default = {
   name: "bax-pi-agent",
-  version: "0.1.4",
+  version: "0.1.5",
   description: "Connect an open pi conversation to Бакс",
   type: "module",
   license: "Apache-2.0",
@@ -2726,7 +2738,10 @@ function extension_default(pi) {
     if (!runId || !uuid.test(rid) || !uuid.test(client)) return;
     if (voice.admit({ rid, client_id: client, voice_job_id: rid })) voice.start(client, runId);
   }
-  pi.on("before_provider_headers", (e, c) => guardedWindow?.guardRequest(e.headers, c));
+  pi.on("before_provider_headers", (e, c) => guardedWindow?.inspectHeaders(e.headers, c));
+  pi.on("before_provider_request", (_e, c) => {
+    guardedWindow?.beforePayload(c);
+  });
   pi.on("context", (e, c) => {
     const withheld = new Set(
       c.sessionManager.getBranch().flatMap(

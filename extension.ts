@@ -1133,7 +1133,10 @@ export default function (pi: ExtensionAPI) {
     if (!runId || !uuid.test(rid) || !uuid.test(client)) return;
     if (voice.admit({rid, client_id: client, voice_job_id: rid})) voice.start(client, runId);
   }
-  pi.on('before_provider_headers', (e, c) => guardedWindow?.guardRequest(e.headers, c));
+  pi.on('before_provider_headers', (e, c) => guardedWindow?.inspectHeaders(e.headers, c));
+  pi.on('before_provider_request', (_e, c) => {
+    guardedWindow?.beforePayload(c);
+  });
   pi.on('context', (e, c) => {
     const withheld = new Set(
       c.sessionManager
