@@ -10,7 +10,7 @@ import { Type as Type2 } from "typebox";
 // package.json
 var package_default = {
   name: "bax-pi-agent",
-  version: "0.1.3",
+  version: "0.1.8",
   description: "Connect an open pi conversation to Бакс",
   type: "module",
   license: "Apache-2.0",
@@ -1474,6 +1474,7 @@ function extension_default(pi) {
           return;
         }
         const q = questions.get(f.question_id);
+        if (q && f.rid === void 0) f = { ...f, rid: q.question_id };
         if (!q || f.verdict !== "choice" || typeof f.option !== "string" || !f.option.trim() || f.option.length > 8e3 || !uuid.test(f.rid))
           return reject("Нет такого открытого вопроса или ответа.");
         if (pending.has(f.rid)) return;
