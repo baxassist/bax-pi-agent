@@ -63,6 +63,7 @@ for (const [projectLocal, coordinated] of [
         'owner-worker.js',
         'native-pump.js',
         'native-route.js',
+        'native-name.js',
         'native-delivery.js',
         'owner-wire.js',
         'owner-process.js',

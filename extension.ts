@@ -3,6 +3,7 @@ import {unlink} from 'node:fs/promises';
 import {dirname, join} from 'node:path';
 import {projectLive} from './project-commands.js';
 import {ProjectWindow} from './project-window.js';
+import {renameNative} from './native-name.js';
 import {OwnerReader} from './owner-reader.js';
 import {getAgentDir, type ExtensionAPI, type ExtensionContext} from '@earendil-works/pi-coding-agent';
 import {getSupportedThinkingLevels} from '@earendil-works/pi-ai/models';
@@ -14,6 +15,7 @@ import {
   bindingFile,
   moveToProject,
   parseRegistration,
+  registrationPaste,
   projectBindings,
   save,
   uuid,
@@ -810,6 +812,16 @@ export default function (pi: ExtensionAPI) {
                 delivery: 'rejected',
                 message: 'Исполнитель не подтверждён.',
               });
+            if (f.type === 'session.close') {
+              if (!project?.online || f.session !== session || !ctx.isIdle() || ctx.hasPendingMessages() || runId || approval || questions.size || pending.size || publications.size || changingModel || compacting)
+                return reply('error',{session:f.session,rid:f.rid,operation:f.type,code:'busy',delivery:'rejected',message:'Разговор работает или ждёт подтверждения.'});
+              return reply('archive.ready',{rid:f.rid});
+            }
+            if (f.type === 'session.rename') {
+              if (!project?.online || f.session !== session || !renameNative(pi, ctx.sessionManager, f.session, f.title))
+                return reply('error', {session:f.session, rid:f.rid, operation:f.type, code:'name_unconfirmed', message:'Имя не подтверждено в файле pi. Проверьте, что разговор сохранён.'});
+              return reply('session.renamed', {session, rid:f.rid, title:pi.getSessionName()});
+            }
             const open = approval;
             if (
               f.type === 'answer' &&
@@ -924,6 +936,38 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on('before_agent_start', (e) => {
     instructionSources(e.systemPromptOptions);
+  });
+  let pairingInput = false;
+  pi.on('input', async (event, c) => {
+    const cfg = registrationPaste(event.text);
+    if (cfg === undefined) return {action:'continue'};
+    const handled = {action:'handled'} as const;
+    // Never use a model- or extension-injected prompt as authority to attach a window.
+    if (!c.hasUI || !['interactive','rpc'].includes(event.source)) return handled;
+    if (!cfg || event.images?.length) {
+      c.ui.notify('Регистрация не передана модели. Вставьте только строку регистрации и адрес релея.', 'warning');
+      return handled;
+    }
+    const owner = ctx, thread = session, target = file;
+    const idle = () => owner === ctx && thread === session && target === file && c.sessionManager.getSessionId() === thread &&
+      c.isIdle() && !c.hasPendingMessages() && !runId && !approval && !questions.size && !compacting && !changingModel;
+    if (pairingInput || !target || !idle()) {
+      c.ui.notify('Регистрация не передана модели. Дождитесь свободного разговора.', 'warning');
+      return handled;
+    }
+    pairingInput = true;
+    try {
+      if (identity || await binding(target)) {
+        c.ui.notify('У разговора уже есть привязка. Она не изменена. Состояние: /bax-status.', 'info');
+      } else if (idle() && await c.ui.confirm('Подключить Бакс?', `Владелец агента ${cfg.agent} получит историю этой ветки и сможет ставить задачи с правами pi. Релей: ${new URL(cfg.url).origin}`)) {
+        if (idle() && !identity && !(await binding(target)) && idle()) {
+          const installed = await save(getAgentDir(),target,cfg,()=>idle() && !identity);
+          if (idle() && !identity) connect(installed);
+        }
+      }
+    } catch { c.ui.notify('Не удалось подтвердить подключение. Проверьте /bax-status.', 'error'); }
+    finally { pairingInput = false; }
+    return handled;
   });
   pi.registerCommand('bax-connect', {
     description: 'Подключить разговор к Баксу (history — просмотр, project — адресная очередь)',

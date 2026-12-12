@@ -41,6 +41,8 @@ export class CoordinatorQueue {
       this.#db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA;
         PRAGMA fullfsync=ON; PRAGMA secure_delete=ON;
         CREATE TABLE IF NOT EXISTS project (id INTEGER PRIMARY KEY CHECK(id=1), selected TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS archived_window (session TEXT PRIMARY KEY, title TEXT NOT NULL, branch TEXT NOT NULL, executor TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS catalog_request (rid TEXT PRIMARY KEY, fingerprint TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS delivery (
           seq INTEGER PRIMARY KEY, client TEXT UNIQUE NOT NULL, route TEXT NOT NULL, digest TEXT NOT NULL,
           state TEXT NOT NULL CHECK(state IN ('queued','uncertain','accepted','rejected')),
@@ -193,6 +195,31 @@ export class CoordinatorQueue {
       AND json_extract(route,'$[0]')=? AND route NOT IN (?,?) RETURNING client`
       )
       .all(session, next, correction);
+  }
+  rememberCommand(rid, fields) {
+    const fingerprint = hash(JSON.stringify(fields));
+    const row = this.#db.prepare('SELECT fingerprint FROM catalog_request WHERE rid=?').get(rid);
+    if (row) return row.fingerprint === fingerprint ? 'repeat' : 'conflict';
+    this.#db.prepare('INSERT INTO catalog_request VALUES(?,?)').run(rid, fingerprint);
+    return 'new';
+  }
+  archived(session) { return !!this.#db.prepare('SELECT 1 FROM archived_window WHERE session=?').get(session); }
+  archivePage(after) {
+    return this.#db.prepare('SELECT session,title FROM archived_window WHERE session>? ORDER BY session LIMIT 51').all(after);
+  }
+  archive({session, branch, executor}, title) {
+    return this.#transaction(db => {
+      if (this.archived(session) || db.prepare("SELECT 1 FROM delivery WHERE state IN ('queued','uncertain') AND json_extract(route,'$[0]')=? LIMIT 1").get(session)) return false;
+      db.prepare('INSERT INTO archived_window(session,title,branch,executor) VALUES(?,?,?,?)').run(session,title,branch,executor);
+      db.prepare("UPDATE project SET selected='' WHERE selected=?").run(session);
+      return true;
+    });
+  }
+  restoreSelection({session,branch,executor}) {
+    return this.#transaction(db => {
+      if(!db.prepare('DELETE FROM archived_window WHERE session=? AND branch=? AND executor=?').run(session,branch,executor).changes)return false;
+      this.select(session);return true;
+    });
   }
   hasOutstanding() {
     return !!this.#db.prepare("SELECT 1 FROM delivery WHERE state IN ('queued','uncertain') LIMIT 1").get();

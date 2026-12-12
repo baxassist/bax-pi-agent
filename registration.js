@@ -1,9 +1,20 @@
-import {renameSync} from 'node:fs';
+import {linkSync, renameSync, unlinkSync} from 'node:fs';
 import {createHash, randomUUID} from 'node:crypto';
 import {mkdir, readFile, readdir, realpath, rename, writeFile} from 'node:fs/promises';
 import {dirname, join} from 'node:path';
 
 export const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+// Recognize the envelope before model input. A malformed or quoted credential must
+// not fall through as a prompt. Only a standalone registration (optionally preceded
+// by an explicit connection request) is eligible for the local confirmation dialog.
+export function registrationPaste(text) {
+  const id = uuid.source.slice(1, -1);
+  const match = new RegExp(`${id}:${id}:`, 'i').exec(text);
+  if (!match) return undefined;
+  const prefix = text.slice(0, match.index).trim();
+  if (prefix && !/^(?:подключи(?:ть)?(?:\s+к)?|connect(?:\s+to)?)\s+(?:бакс[ау]?|bax)(?:,?\s+(?:пожалуйста|пжлст|please))?\s*[:.!]?$/iu.test(prefix)) return null;
+  try { return parseRegistration(text.slice(match.index)); } catch { return null; }
+}
 export function parseRegistration(input) {
   const [key, address, extra] = input.trim().split(/\s+/);
   const [agent, key_id, secret, rest] = key.split(':');
@@ -98,7 +109,7 @@ export async function moveToProject(file, expected, canMove) {
   renameSync(file, file + '.project');
   return {...current, mode: 'project'};
 }
-export async function save(root, file, config) {
+export async function save(root, file, config, ifAbsent) {
   // Older extensions must not mistake a view-only grant for permission to execute tasks.
   const previous = await binding(file);
   if (previous && previous.mode !== config.mode)
@@ -119,6 +130,11 @@ export async function save(root, file, config) {
   await mkdir(dirname(file), {recursive: true, mode: 0o700});
   const temp = file + '.' + randomUUID();
   await writeFile(temp, JSON.stringify(value), {flag: 'wx', mode: 0o600});
-  await rename(temp, file);
+  if (ifAbsent) {
+    try {
+      if (await binding(file) || !ifAbsent()) throw Error('Привязка или разговор изменились.');
+      linkSync(temp,file); // exclusive commit, never overwrite a competing direct grant
+    } finally { unlinkSync(temp); }
+  } else await rename(temp, file);
   return value;
 }

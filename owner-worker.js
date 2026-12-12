@@ -66,7 +66,7 @@ export async function connectWorker(
           op: 'attach',
           mode: 'queue',
           session,
-          title: `Разговор ${session.slice(0, 8)}`,
+          title: lifecycle.title?.() || `Разговор ${session.slice(0, 8)}`,
           native_next: true,
           native_turns: lifecycle.fullWindow === true,
           proof: proof(config.secret, msg.nonce, session, 'queue'),

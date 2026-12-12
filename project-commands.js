@@ -9,7 +9,14 @@ export const windowControls = [
   'files.read',
   'context.get',
   'session.status.get',
+  'session.rename',
+  'session.close',
 ];
+export function windowTitle(value) {
+  if (typeof value !== 'string' || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(value)) return null;
+  const title = value.trim();
+  return title && Array.from(title).length <= 100 ? title : null;
+}
 export const projectLive = [
   'delta',
   'message',

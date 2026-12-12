@@ -10,6 +10,8 @@ export async function buildEntry(root, check = false) {
     absWorkingDir: root,
     entryPoints: ['extension.ts'],
     bundle: true,
+    minifyIdentifiers: true,
+    minifySyntax: true, // keep the entry within the preflight limit of installed 0.1.3
     format: 'esm',
     platform: 'node',
     target: 'es2022',
@@ -20,6 +22,7 @@ export async function buildEntry(root, check = false) {
   });
   const file = join(root, 'bax-extension.ts'),
     text = outputFiles[0].text;
+  if (Buffer.byteLength(text) >= 128 * 1024) throw Error('Entry exceeds the installed updater preflight limit');
   if (!check) return writeFile(file, text);
   if ((await readFile(file, 'utf8')) !== text)
     throw Error('bax-extension.ts is out of date: run npm run build');

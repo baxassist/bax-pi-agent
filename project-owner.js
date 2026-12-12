@@ -44,9 +44,19 @@ export class ProjectOwner {
   list() {
     return {selected: this.#selected, live: [...this.#workers.keys()]};
   }
-  select(expected, session) {
-    if (this.#selected !== expected || !this.#workers.has(session)) return false;
-    this.#select(session);
+  rememberCommand(rid, fields) { return this.#queue.rememberCommand(rid, fields); }
+  archived(session) { return this.#queue.archived(session); }
+  archivePage(after) { return this.#queue.archivePage(after); }
+  archive(expected, lease, title) {
+    this.#verify(lease);
+    if (this.#updating || this.#selected !== expected || !lease.route || lease.turn || !this.#queue.archive(lease.route,title)) return false;
+    this.#selected = this.#queue.selected();
+    return true;
+  }
+  select(expected, session, restore=false) {
+    if (this.#selected !== expected || !this.#workers.has(session) || this.archived(session)!==restore) return false;
+    if(restore){const route=this.#workers.get(session).route;if(!route || !this.#queue.restoreSelection(route))return false;this.#selected=session;}
+    else this.#select(session);
     return true;
   }
   #select(session) {
@@ -91,7 +101,7 @@ export class ProjectOwner {
   // suspend B or give B the right to pull A's mail. Never redirect a failed transfer.
   claim(lease, kind) {
     this.#verify(lease);
-    if (!lease.route || (kind === 'correction' ? !lease.turn : lease.turn)) return null;
+    if (this.archived(lease.session) || !lease.route || (kind === 'correction' ? !lease.turn : lease.turn)) return null;
     const address = {...lease.route, kind, turn: lease.turn};
     const mail = this.#queue.take(address);
     if (mail?.voiceJob) lease.voiceClaims.add(mail.client);

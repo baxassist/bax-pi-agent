@@ -48,6 +48,7 @@ export class ProjectWindow {
                 if (worker && this.#worker === worker) this.#status(s);
                 else early = s;
               },
+              title: () => this.pi.getSessionName(),
               control: this.handlers.control,
               afterHistory: this.handlers.afterHistory,
               fullWindow: true,
