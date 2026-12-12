@@ -1,13 +1,23 @@
 import {createHash, randomUUID} from 'node:crypto';
 import {unlink} from 'node:fs/promises';
-import {dirname} from 'node:path';
+import {dirname, join} from 'node:path';
+import {projectLive} from './project-commands.js';
+import {ProjectWindow} from './project-window.js';
 import {OwnerReader} from './owner-reader.js';
 import {getAgentDir, type ExtensionAPI, type ExtensionContext} from '@earendil-works/pi-coding-agent';
 import {getSupportedThinkingLevels} from '@earendil-works/pi-ai/models';
 import {Type} from 'typebox';
 import manifest from './package.json';
 import {Relay} from './relay.js';
-import {bindingFile, load, parseRegistration, projectBindings, save, uuid} from './registration.js';
+import {
+  binding,
+  bindingFile,
+  moveToProject,
+  parseRegistration,
+  projectBindings,
+  save,
+  uuid,
+} from './registration.js';
 import {Voice} from './voice.js';
 import {
   deliveredText,
@@ -34,12 +44,12 @@ export default function (pi: ExtensionAPI) {
     session = '',
     file = '',
     link: Relay | undefined;
-  let reader: OwnerReader | undefined;
-  const connected = () => !!(link?.send || reader?.online);
+  let reader: OwnerReader | undefined, project: ProjectWindow | undefined;
+  const connected = () => !!(link?.send || reader?.online || project?.online);
   let compacting = false,
     gates = false,
     cursor = 0;
-  let approval: {card: any; finish: (allow: boolean) => void} | undefined;
+  let approval: {card: any; finish: (allow: boolean) => void; executor?: string} | undefined;
   const questions = new Map<string, any>(),
     pending = new Set<string>();
   const publications = new Map<string, (result: any) => void>();
@@ -50,7 +60,12 @@ export default function (pi: ExtensionAPI) {
   const send = (type: string, fields: Record<string, any> = {}) => {
     if (type === 'status' && fields.state) reportedState = fields.state;
     view.observe(type, fields);
-    if (reader && ['delta', 'message', 'done', 'status'].includes(type)) return reader.live(type, fields);
+    const window = reader ?? project;
+    if (
+      window &&
+      (['delta', 'message', 'done', 'status'].includes(type) || (project && projectLive.includes(type)))
+    )
+      return window.live(type, fields);
     const sent = link?.send?.(type, {
       session,
       ...(runTrace && fields.turn_id && fields.turn_id === lastRun && {traceparent: runTrace}),
@@ -81,7 +96,13 @@ export default function (pi: ExtensionAPI) {
       !!approval ||
       !!(pending.size || questions.size || publications.size) ||
       compacting,
-    binding: () => (link?.send ? identity : undefined),
+    binding: () => (link?.send || project?.online ? identity : undefined),
+    reserve: async () => {
+      const p = project;
+      if (!p) return async () => {};
+      if (!(await p.update(true))) return false;
+      return () => p.update(false);
+    },
     live,
   });
   let changingModel = false;
@@ -751,6 +772,8 @@ export default function (pi: ExtensionAPI) {
     invalidateBranch();
     void power?.close();
     power = undefined;
+    project?.stop();
+    project = undefined;
     reader?.stop();
     reader = undefined;
     link?.stop();
@@ -766,9 +789,67 @@ export default function (pi: ExtensionAPI) {
     identity = {agent: config.agent, install_id: config.install_id};
     relayState = 'connecting';
     cursor = branch().length;
-    if (config.mode === 'history') {
+    if (config.mode === 'project' || config.mode === 'history') {
       const entry = pi.getCommands().find((cmd) => cmd.name === 'bax-connect' && cmd.source === 'extension')
         ?.sourceInfo?.path;
+      if (config.mode === 'project') {
+        project = new ProjectWindow(pi, ctx, dirname(file), file, config, entry ?? '', manifest.version, {
+          afterHistory: () => {
+            card(true);
+            if (project?.verified) {
+              stats();
+              send('model.settings', modelSettings());
+            }
+          },
+          control: async (f: any, reply: any) => {
+            if (f.type !== 'voice.status' && !(await project?.executor()))
+              return reply('error', {
+                session,
+                rid: f.rid,
+                code: 'unverified_worker',
+                delivery: 'rejected',
+                message: 'Исполнитель не подтверждён.',
+              });
+            const open = approval;
+            if (
+              f.type === 'answer' &&
+              (!open ||
+                open.card.question_id !== f.question_id ||
+                !open.executor ||
+                open.executor !== (await project?.executor()) ||
+                open !== approval)
+            )
+              return reply('error', {
+                session,
+                rid: f.rid,
+                code: 'stale_question',
+                delivery: 'rejected',
+                message: 'Нет подтверждённого разрешения в этом разговоре.',
+              });
+            await frame(f, reply);
+          },
+          modelsFile: join(getAgentDir(), 'models.json'),
+          turn: () => runId || null,
+          blocked: () => changingModel || compacting || !!approval || !!questions.size,
+          status: (s: string) => {
+            relayState = s;
+            if (s === 'ready') {
+              lastReady = new Date().toISOString();
+              updater.ready(ctx);
+            } else approval?.finish(false);
+            ctx.ui.setStatus('bax', `Бакс: ${s === 'ready' ? 'координатор подключён' : connectionText()}`);
+          },
+          read: (f: any) =>
+            page(
+              branch(),
+              f.type === 'history' ? f.before : 0,
+              Number.isSafeInteger(f.limit) ? Math.max(1, Math.min(100, f.limit)) : 50,
+              session
+            ),
+        });
+        void project.start();
+        return;
+      }
       reader = new OwnerReader(
         dirname(file),
         config,
@@ -829,8 +910,7 @@ export default function (pi: ExtensionAPI) {
     updater.restore(c);
     if (!c.hasUI) return;
     file = await bindingFile(getAgentDir(), c.cwd, session);
-    const observed = await load(file + '.history');
-    const v = observed ? {...observed, mode: 'history'} : await load(file);
+    const v = await binding(file);
     if (v) connect(v);
   });
   pi.on('session_shutdown', stop);
@@ -839,20 +919,62 @@ export default function (pi: ExtensionAPI) {
     approval?.finish(false);
     restore();
     cursor = branch().length;
+    project?.moved();
     if (link?.send) selection();
   });
   pi.on('before_agent_start', (e) => {
     instructionSources(e.systemPromptOptions);
   });
   pi.registerCommand('bax-connect', {
-    description: 'Подключить этот разговор к Баксу (history — только просмотр через координатор)',
+    description: 'Подключить разговор к Баксу (history — просмотр, project — адресная очередь)',
     async handler(args, c) {
       if (!c.hasUI || !file) return;
       const mode = args.trim();
-      if (mode === 'history' && typeof process.getuid !== 'function')
+      if ((mode === 'history' || mode === 'project') && typeof process.getuid !== 'function')
         return c.ui.notify('Просмотр нескольких окон требует системы с Unix-сокетами.', 'warning');
-      if (mode && mode !== 'history')
-        return c.ui.notify('Используйте /bax-connect или /bax-connect history.', 'warning');
+      if (mode && !['history', 'project'].includes(mode))
+        return c.ui.notify(
+          'Используйте /bax-connect, /bax-connect project или /bax-connect history.',
+          'warning'
+        );
+      if (mode === 'project') {
+        const existing = await binding(file);
+        if (existing?.mode === 'project')
+          return c.ui.notify('Этот разговор уже использует координатор.', 'info');
+        if (existing) {
+          if (existing.mode) return c.ui.notify('Сначала отключите режим просмотра.', 'warning');
+          const origin = identity,
+            sourceFile = file,
+            sourceSession = session;
+          const safe = () =>
+            identity === origin &&
+            file === sourceFile &&
+            session === sourceSession &&
+            c.isIdle() &&
+            !runId &&
+            !pending.size &&
+            !corrections.size &&
+            !later.size &&
+            !questions.size &&
+            !approval &&
+            !publications.size &&
+            !compacting &&
+            !changingModel &&
+            !c.hasPendingMessages();
+          if (!safe())
+            return c.ui.notify('Переход невозможен во время работы или при открытом вопросе.', 'warning');
+          if (
+            !(await c.ui.confirm(
+              'Переключить этот разговор на координатор?',
+              'Ключ и история останутся прежними. Доступны просмотр и отдельные задачи при подтверждённом исполнителе.'
+            ))
+          )
+            return;
+          if (!safe()) return c.ui.notify('Состояние разговора изменилось. Переход отменён.', 'warning');
+          connect(await moveToProject(file, existing, safe));
+          return;
+        }
+      }
       instructionSources(c.getSystemPromptOptions());
       const input = await c.ui.input('Вставьте регистрацию и адрес из Бакса (не в чат)');
       if (!input) return;
@@ -868,11 +990,13 @@ export default function (pi: ExtensionAPI) {
           'Подключить Бакс?',
           mode === 'history'
             ? `Только просмотр: владелец агента увидит переписку и сможет переключаться между явно подключёнными окнами. Выполнение задач с телефона запрещено. Релей: ${config.url}`
-            : `Владелец агента получит историю этой ветки и сможет ставить задачи с вашими правами pi. Релей: ${config.url}`
+            : mode === 'project'
+              ? `Владелец агента сможет выбирать подключённые окна и поручать отдельные задачи с правами pi. Без проверяемого исполнителя доступен только просмотр. Релей: ${config.url}`
+              : `Владелец агента получит историю этой ветки и сможет ставить задачи с вашими правами pi. Релей: ${config.url}`
         ))
       )
         return;
-      connect(await save(getAgentDir(), file, mode === 'history' ? {...config, mode} : config));
+      connect(await save(getAgentDir(), file, mode ? {...config, mode} : config));
     },
   });
   pi.registerCommand('bax-attach', {
@@ -886,7 +1010,8 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       const labels = bindings.map(
-        (v) => `${v.agent} · ${v.mode === 'history' ? 'только просмотр' : 'история и инструменты'}`
+        (v) =>
+          `${v.agent} · ${v.mode === 'history' ? 'только просмотр' : v.mode === 'project' ? 'очередь проекта' : 'история и инструменты'}`
       );
       const agent = await c.ui.select('Какому агенту открыть этот разговор?', labels);
       const config = agent && bindings[labels.indexOf(agent)];
@@ -897,7 +1022,7 @@ export default function (pi: ExtensionAPI) {
     description: 'Связь с Баксом без обращения к модели',
     handler: async (_, c) =>
       c.ui.notify(
-        `Бакс ${manifest.version} · ${reader?.online ? 'просмотр подключён' : link?.send ? 'на связи' : 'нет связи'} · ${session}${connected() ? '' : ` · ${connectionText()}`}${lastReady ? ` · последнее соединение ${lastReady}` : ''}`,
+        `Бакс ${manifest.version} · ${project?.online ? (project.verified ? 'очередь подключена' : 'просмотр: исполнитель не подтверждён') : reader?.online ? 'просмотр подключён' : link?.send ? 'на связи' : 'нет связи'} · ${session}${connected() ? '' : ` · ${connectionText()}`}${lastReady ? ` · последнее соединение ${lastReady}` : ''}`,
         'info'
       ),
   });
@@ -905,7 +1030,7 @@ export default function (pi: ExtensionAPI) {
     description: 'Забыть привязку этого разговора',
     async handler(_, c) {
       if (!file) return;
-      const binding = reader ? file + '.history' : file;
+      const binding = project ? file + '.project' : reader ? file + '.history' : file;
       stop();
       try {
         await unlink(binding);
@@ -946,7 +1071,7 @@ export default function (pi: ExtensionAPI) {
     description: 'Подтверждать каждый инструмент этого разговора с телефона',
     async handler(_, c) {
       if (!c.hasUI) return;
-      if (!gates && !link?.send) {
+      if (!gates && !link?.send && !(await project?.executor())) {
         c.ui.notify('Сначала подключите Бакс.', 'warning');
         return;
       }
@@ -967,7 +1092,9 @@ export default function (pi: ExtensionAPI) {
     if (!gates || ['bax_status', 'bax_ask', 'bax_resolve_question', 'bax_publish'].includes(e.toolName))
       return;
     const denied = {block: true, reason: 'Бакс не подтвердил вызов инструмента.'};
-    if (!link?.send || approval || c.signal?.aborted) return denied;
+    const owner = project,
+      executor = await owner?.executor();
+    if ((!link?.send && !executor) || owner !== project || approval || c.signal?.aborted) return denied;
     const preview = JSON.stringify(e.input);
     if (preview.length > 8000)
       return {block: true, reason: 'Вызов слишком длинный для полной проверки на телефоне.'};
@@ -993,15 +1120,43 @@ export default function (pi: ExtensionAPI) {
         card();
         done(value);
       }
-      approval = {card: q, finish};
+      approval = {card: q, finish, executor};
       c.signal?.addEventListener('abort', abort, {once: true});
       card();
       send('status', {state: 'waiting'});
     });
     if (!allowed) return denied;
   });
+  let guardedWindow: ProjectWindow | undefined,
+    proposedVoice: {rid: string; voice_client: string; coordinator_receipt: string; run: string} | undefined;
+  function startNativeVoice(rid: string, client: string) {
+    if (!runId || !uuid.test(rid) || !uuid.test(client)) return;
+    if (voice.admit({rid, client_id: client, voice_job_id: rid})) voice.start(client, runId);
+  }
+  pi.on('before_provider_headers', (e, c) => guardedWindow?.guardRequest(e.headers, c));
+  pi.on('context', (e, c) => {
+    const withheld = new Set(
+      c.sessionManager
+        .getBranch()
+        .flatMap((row) =>
+          row.type === 'custom' && row.customType === 'bax.pi.withheld' ? [(row.data as any)?.receipt] : []
+        )
+    );
+    if (withheld.size)
+      return {
+        messages: e.messages.filter(
+          (m) =>
+            !(
+              m.role === 'custom' &&
+              m.customType === task &&
+              withheld.has((m.details as any)?.coordinator_receipt)
+            )
+        ),
+      };
+  });
   pi.on('agent_start', () => {
     lastRun = runId = randomUUID();
+    project?.changed();
     runTrace = `00-${randomUUID().replaceAll('-', '')}-${randomUUID().replaceAll('-', '').slice(0, 16)}-01`;
     view.start();
     failed = false;
@@ -1018,12 +1173,18 @@ export default function (pi: ExtensionAPI) {
       };
     if (m.role !== 'custom' || m.customType !== task) return;
     const details = m.details as {rid?: string; answer?: string; voice_client?: string; traceparent?: string};
+    if (project && (m.details as any)?.coordinator_receipt) {
+      guardedWindow = project;
+      project.offered(details);
+    }
     if (details?.traceparent) runTrace = details.traceparent;
     if (!details?.rid || !uuid.test(details.rid)) return;
     pending.delete(details.rid);
     intents.delete(details.rid);
     if (details.answer) resolve(details.answer);
-    if (details.voice_client) voice.start(details.voice_client, runId || undefined);
+    if (details.voice_client && project && (m.details as any)?.coordinator_receipt)
+      startNativeVoice(details.rid, details.voice_client);
+    else if (details.voice_client) voice.start(details.voice_client, runId || undefined);
     else send('run.received', {rid: details.rid});
   });
   pi.on('message_end', async (e) => {
@@ -1064,10 +1225,24 @@ export default function (pi: ExtensionAPI) {
       });
   });
   pi.on('turn_start', () => {
+    if (proposedVoice) {
+      const p = proposedVoice;
+      proposedVoice = undefined;
+      if (
+        runId === p.run &&
+        branch().some(
+          (e) =>
+            e.type === 'custom_message' &&
+            e.customType === task &&
+            (e.details as any)?.coordinator_receipt === p.coordinator_receipt
+        )
+      )
+        startNativeVoice(p.rid, p.voice_client);
+    }
     reconcile();
     live();
   });
-  pi.on('turn_end', (e) => {
+  pi.on('turn_end', async (e) => {
     reconcile();
     live();
     if (!runId || e.outcome !== 'completed' || ctx.signal?.aborted) return;
@@ -1088,6 +1263,18 @@ export default function (pi: ExtensionAPI) {
         details: details(m),
       });
     }
+    if (project) {
+      const window = project,
+        original = runId;
+      const msg = await window.correction(original);
+      if (msg && project === window && original === runId && !ctx.signal?.aborted) {
+        guardedWindow = window;
+        window.offered(msg.details);
+        if (msg.details.voice_client)
+          proposedVoice = {...msg.details, voice_client: msg.details.voice_client, run: original};
+        drafts.push({type: 'custom_message' as const, ...msg});
+      }
+    }
     if (drafts.length) return {entries: [...e.entries, ...drafts], continue: true};
   });
   pi.on('agent_end', closeRun);
@@ -1105,6 +1292,8 @@ export default function (pi: ExtensionAPI) {
         turn_id: lastRun,
         message: 'pi не получил ответ модели. Проверьте сессию на компьютере.',
       });
+    if (project) await project.recover().catch(() => 0);
+    proposedVoice = undefined;
     if (!voice.finish(status))
       send('done', {status, turn_id: lastRun, ...(cancel && {turn_id: cancel.run, rid: cancel.rid})});
     cancel = undefined;
@@ -1120,9 +1309,14 @@ export default function (pi: ExtensionAPI) {
       queue(next.rid, next.content, details(next));
       break;
     }
+    guardedWindow = undefined;
+    project?.settled();
     updater.schedule(ctx);
   });
-  pi.on('model_select', stats);
+  pi.on('model_select', () => {
+    project?.changed();
+    stats();
+  });
   pi.on('thinking_level_select', stats);
   pi.registerTool({
     name: 'bax_status',
@@ -1132,7 +1326,7 @@ export default function (pi: ExtensionAPI) {
     async execute() {
       return result({
         connected: connected(),
-        readonly: !!reader,
+        readonly: !!reader || (!!project && !project.verified),
         loaded_version: manifest.version,
         connection_state: connectionText(),
         last_connected_at: lastReady,

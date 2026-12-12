@@ -1,5 +1,6 @@
 // Local launcher input is a private pipe, never a command-line argument, environment
 // variable or relay frame. No logging of registration, task content or provider state.
+import manifest from './package.json' with {type: 'json'};
 import {listenOwner} from './owner-socket.js';
 import {parseRegistration, uuid} from './registration.js';
 
@@ -35,7 +36,9 @@ try {
     {...registration, install_id: config.install_id},
     {
       path: identity.path,
-      agent_version: identity.agent_version,
+      // The window may still run A while this managed checkout already contains B.
+      // Never let its version claim label or authenticate a different owner build.
+      agent_version: manifest.version,
       mode: identity.mode === 'history' ? 'history' : 'queue',
     },
     stop

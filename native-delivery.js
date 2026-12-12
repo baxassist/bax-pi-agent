@@ -7,8 +7,8 @@ import {task, taskContent, deliveredText, materialize} from './conversation.js';
 import {uuid} from './registration.js';
 import {queuePayload, payloadDigest, dispatchProof} from './queue-payload.js';
 
-// Only this opaque value and the ordinary rid go into native message metadata. No route,
-// credential, attachment copy or extra message. Old rows/entries cannot prove receipt.
+// Proof of this dispatch is separate from the opaque executor/branch guards used
+// before calling the model. No credential or second attachment copy in metadata.
 function witness({client, digest, dispatch, address}) {
   if (!uuid.test(client) || !uuid.test(dispatch) || !/^[a-f0-9]{64}$/.test(digest) || !address) return null;
   const {session, branch, executor, kind, turn} = address;
@@ -23,26 +23,30 @@ function witness({client, digest, dispatch, address}) {
 // For an idle worker only. If the lease, branch or executor changed during a pull or file
 // materialization, leave the claim uncertain. Never offer the payload on another turn.
 export async function offerNativeNext(pi, worker, verifiedIdleRoute, uploadDirectory) {
-  const initial = verifiedIdleRoute();
+  const msg = await prepareNative('next', worker, verifiedIdleRoute, uploadDirectory);
+  if (!msg) return false;
+  pi.sendMessage(msg, {triggerTurn: true, deliverAs: 'followUp'});
+  return true;
+}
+export async function prepareNative(kind, worker, verifiedRoute, uploadDirectory) {
+  const initial = await verifiedRoute();
   if (
     !initial ||
-    initial.turn !== null ||
+    (kind === 'next' ? initial.turn !== null : kind !== 'correction' || !initial.turn) ||
     ![initial.session, initial.branch, initial.executor].every((v) => typeof v === 'string' && v.length)
   )
     return false;
-  const mail = await worker.claim('next');
+  const mail = await worker.claim(kind);
   if (!mail) return false;
   const key = witness(mail);
   const matches = (route) =>
-    route &&
-    ['session', 'branch', 'executor'].every((k) => mail.address[k] === route[k]) &&
-    route.turn === null;
+    route && ['session', 'branch', 'executor', 'turn'].every((k) => mail.address[k] === route[k]);
   if (
     !key ||
-    mail.voiceJob !== null ||
-    mail.address.kind !== 'next' ||
+    (mail.voiceJob !== null && !uuid.test(mail.voiceJob)) ||
+    mail.address.kind !== kind ||
     !matches(initial) ||
-    !matches(verifiedIdleRoute())
+    !matches(await verifiedRoute())
   )
     return false;
   if (payloadDigest(queuePayload(mail.text, mail.attachments, mail.voiceJob)) !== mail.digest) return false;
@@ -54,12 +58,19 @@ export async function offerNativeNext(pi, worker, verifiedIdleRoute, uploadDirec
     }),
     uploadDirectory
   );
-  if (!matches(verifiedIdleRoute())) return false;
-  pi.sendMessage(
-    {customType: task, content, display: true, details: {rid: mail.client, coordinator_receipt: key}},
-    {triggerTurn: true, deliverAs: 'followUp'}
-  );
-  return true; // Offered, NOT a receipt. A new empty session may not even have a file yet.
+  if (!matches(await verifiedRoute())) return false;
+  return {
+    customType: task,
+    content,
+    display: true,
+    details: {
+      rid: mail.voiceJob ?? mail.client,
+      ...(mail.voiceJob && {voice_client: mail.client}),
+      coordinator_receipt: key,
+      coordinator_executor: mail.address.executor,
+      coordinator_branch: mail.address.branch,
+    },
+  }; // Offer, not a durable receipt.
 }
 
 function nativeMatch(entry, expected) {
@@ -67,7 +78,11 @@ function nativeMatch(entry, expected) {
   const key = entry.details?.coordinator_receipt;
   if (typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key)) return false;
   const intent = expected.get(payloadDigest(key));
-  return !!intent && entry.details.rid === intent.client;
+  return (
+    !!intent &&
+    entry.details.rid === (intent.voiceJob ?? intent.client) &&
+    (!intent.voiceJob || entry.details.voice_client === intent.client)
+  );
 }
 
 // Match both the active native branch and the host's on-disk session. getBranch() alone
@@ -114,12 +129,26 @@ async function persisted(manager, expected) {
   }
 }
 
+async function settleNative(manager, worker, row, proof) {
+  if (!row.voiceJob) return worker.settle({...row, proof}, 'accepted');
+  const state = manager
+    .getBranch()
+    .findLast(
+      (e) =>
+        e.type === 'custom' &&
+        e.customType === 'bax.pi.voice' &&
+        e.data?.job_id === row.voiceJob &&
+        e.data?.client_id === row.client
+    )?.data;
+  if (!uuid.test(state?.turn_id)) return false;
+  return worker.settle({...row, proof, turn_id: state.turn_id}, 'accepted');
+}
 // Re-read active branch after disk I/O. The coordinator independently rechecks the lease,
 // address, digest and original dispatch generation. Missing evidence is *not* rejection.
 export async function reconcileNative(manager, worker, isCurrent) {
   let after = 0,
     accepted = 0;
-  while (isCurrent()) {
+  while (await isCurrent()) {
     const batch = await worker.unconfirmed(after);
     if (!batch.length) break;
     const expected = new Map();
@@ -129,12 +158,12 @@ export async function reconcileNative(manager, worker, isCurrent) {
     }
     const found = await persisted(manager, expected);
     for (const [key, id] of found) {
-      if (!isCurrent()) return accepted;
+      if (!(await isCurrent())) return accepted;
       if (
         manager
           .getBranch()
           .some((e) => e.id === id && nativeMatch(e, expected) && e.details.coordinator_receipt === key) &&
-        (await worker.settle({...expected.get(payloadDigest(key)), proof: key}, 'accepted'))
+        (await settleNative(manager, worker, expected.get(payloadDigest(key)), key))
       )
         accepted++;
     }

@@ -99,7 +99,9 @@ export function message(entry, index, session, previous, duplicates) {
     text: text || (interrupted ? 'Ответ прерван.' : 'Изображение'),
     ...(images.length && {images}),
     ...(meta?.turn_id && {turn_id: meta.turn_id}),
-    ...(remote && {rid: m.details?.rid}),
+    // Relay treats a user message with rid as an acceptance. Native queue acceptance
+    // is emitted only after disk readback, not when viewing the first in-memory turn.
+    ...(remote && !m.details?.coordinator_receipt && {rid: m.details?.rid}),
     ...(m.model && {model: m.model, effort: meta?.effort ?? m.thinkingLevel}),
   };
 }

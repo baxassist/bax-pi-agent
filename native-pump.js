@@ -10,20 +10,20 @@ export function nativePump(pi, manager, worker, verifiedRoute, isIdle, uploadDir
   const session = manager.getSessionId();
   const current = () => !closed && worker.isCurrent() && session === manager.getSessionId();
   async function cycle() {
-    const route = {...verifiedRoute()}; // Snapshot host fields; never retain a mutable identity object.
+    const route = {...(await verifiedRoute())}; // Snapshot host fields; never retain a mutable identity object.
     if (route.session !== session || !route.branch || !route.executor) {
       await worker.report({branch: null, executor: null, turn: null});
       return;
     }
-    const same = () => {
-      const r = verifiedRoute();
+    const same = async () => {
+      const r = await verifiedRoute();
       return current() && r && ['session', 'branch', 'executor', 'turn'].every((k) => r[k] === route[k]);
     };
     await worker.report(route);
-    if (!same()) return;
+    if (!(await same())) return;
     await reconcileNative(manager, worker, same);
-    if (!same() || offered || !isIdle() || route.turn !== null) return;
-    const idle = () => (same() && isIdle() ? route : null);
+    if (!(await same()) || offered || !isIdle() || route.turn !== null) return;
+    const idle = async () => ((await same()) && isIdle() ? route : null);
     // Mark before calling pi: a fast turn may already settle while the asynchronous
     // offer is returning. Only the native settled boundary unlocks another turn.
     offered = true;

@@ -1,4 +1,5 @@
 import test from 'node:test';
+import manifest from '../package.json' with {type:'json'};
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {createConnection} from 'node:net';
@@ -83,6 +84,7 @@ test('private socket owner: restart before pull, reconnect B then A, single HMAC
     const closed = once(socket, 'close');
     const send = jsonWire(socket, (msg) => messages.push(msg));
     const challenge = await wait(() => messages.find((m) => m.event === 'challenge'));
+    assert.equal(challenge.version,manifest.version,'owner reports its actual package, not the launcher version');
     send({op: 'attach', session, proof: proof(secret, challenge.nonce, session)});
     if (secret !== config.secret) {
       await closed;

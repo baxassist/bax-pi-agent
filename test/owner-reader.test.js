@@ -1,4 +1,5 @@
 import test from 'node:test';
+import manifest from '../package.json' with {type:'json'};
 import assert from 'node:assert/strict';
 import {randomUUID, randomBytes} from 'node:crypto';
 import {mkdtemp, rm, stat} from 'node:fs/promises';
@@ -55,7 +56,7 @@ test('history grant is invisible to old pi; two readers cannot write or leak bac
       }
     });
   });
-  const read = (id, session = id, version = 'test') => {
+  const read = (id, session = id, version = manifest.version) => {
     const states = [];
     const worker = new OwnerReader(
       dir,

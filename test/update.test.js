@@ -17,9 +17,13 @@ import {buildEntry} from '../build.mjs';
 const exec = promisify(execFile);
 test('shipped entry exactly matches the current sources and release version', () =>
   buildEntry(fileURLToPath(new URL('../', import.meta.url)), true));
-for (const projectLocal of [false, true])
+for (const [projectLocal, coordinated] of [
+  [false, false],
+  [true, false],
+  [false, true],
+])
   test(
-    `installed pi (${projectLocal ? 'project HTTPS' : 'user SSH'}): A → B reload authenticates the same conversation`,
+    `installed pi (${projectLocal ? 'project HTTPS' : 'user SSH'}${coordinated ? ' project window' : ''}): A → B reload authenticates the same conversation`,
     {timeout: 90000},
     async (t) => {
       const source = projectLocal
@@ -35,6 +39,7 @@ for (const projectLocal of [false, true])
         PATH: process.env.PATH,
         HOME: root,
         TERM: 'dumb',
+        PI_UPDATE_FIXTURE: 'synthetic-update',
         GIT_CONFIG_NOSYSTEM: '1',
         GIT_CONFIG_COUNT: '1',
         GIT_CONFIG_KEY_0: `url.file://${upstream}.insteadOf`,
@@ -51,6 +56,13 @@ for (const projectLocal of [false, true])
         'updates.ts',
         'registration.js',
         'owner-reader.js',
+        'project-window.js',
+        'project-commands.js',
+        'launch-owner.js',
+        'owner-worker.js',
+        'native-pump.js',
+        'native-route.js',
+        'native-delivery.js',
         'owner-wire.js',
         'owner-process.js',
         'owner-socket.js',
@@ -180,7 +192,8 @@ for (const projectLocal of [false, true])
           providers: {
             fixture: {
               api: 'openai-completions',
-              apiKey: 'fixture',
+              apiKey: coordinated ? '$PI_UPDATE_FIXTURE' : 'fixture',
+              authHeader: coordinated,
               baseUrl: `http://${url}/v1`,
               models: [{id: 'fixture', name: 'Fixture', reasoning: false}],
             },
@@ -239,8 +252,13 @@ for (const projectLocal of [false, true])
           `${label}; hello versions=${frames.filter((f) => f.type === 'hello').map((f) => f.agent_version)}; notices=${notices.join(';')}`
         );
       };
-      rpc('/bax-connect');
-      await wait(() => frames.some((f) => f.type === 'session.changed'), 'A ready');
+      rpc(coordinated ? '/bax-connect project' : '/bax-connect');
+      await wait(
+        () =>
+          frames.some((f) => f.type === 'session.changed') &&
+          (!coordinated || frames.some((f) => f.type === 'caps' && f.readonly === false)),
+        'A ready'
+      );
       await publish('8.0.2');
       const rid = randomUUID();
       peer.send(JSON.stringify({v: 1, type: 'run', rid, session, text: 'Обнови плагин Бакс'}));
@@ -299,7 +317,12 @@ for (const projectLocal of [false, true])
         'restored history'
       );
       const rows = frames.filter((f) => f.type === 'message' && f.history_rid === history);
-      assert.equal(rows.filter((f) => f.rid === rid).length, 1);
+      assert.equal(
+        rows.filter((f) =>
+          coordinated ? f.kind === 'user' && f.text === 'Обнови плагин Бакс' : f.rid === rid
+        ).length,
+        1
+      );
       assert.equal(
         rows.filter((f) => f.kind === 'event' && f.text.includes('Бакс обновлён до 8.0.2')).length,
         1

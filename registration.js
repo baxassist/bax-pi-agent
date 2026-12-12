@@ -1,3 +1,4 @@
+import {renameSync} from 'node:fs';
 import {createHash, randomUUID} from 'node:crypto';
 import {mkdir, readFile, readdir, realpath, rename, writeFile} from 'node:fs/promises';
 import {dirname, join} from 'node:path';
@@ -52,11 +53,15 @@ export async function projectBindings(file) {
     throw e;
   }
   for (const entry of entries)
-    if (entry.isFile() && /^[a-f0-9]{64}\.json(?:\.history)?$/.test(entry.name)) {
+    if (entry.isFile() && /^[a-f0-9]{64}\.json(?:\.(?:history|project))?$/.test(entry.name)) {
       const v = await load(join(dir, entry.name));
       if (v && uuid.test(v.agent)) {
-        const history = entry.name.endsWith('.history');
-        byAgent.set(`${v.agent}:${history}`, history ? {...v, mode: 'history'} : v);
+        const mode = entry.name.endsWith('.history')
+          ? 'history'
+          : entry.name.endsWith('.project')
+            ? 'project'
+            : undefined;
+        byAgent.set(`${v.agent}:${mode ?? 'direct'}`, {...v, mode});
       }
     }
   return [...byAgent.values()];
@@ -69,12 +74,36 @@ export async function load(file) {
     throw Error('Регистрация pi недоступна.');
   }
 }
+const suffix = (mode) => (mode === 'history' ? '.history' : mode === 'project' ? '.project' : '');
+export async function binding(file) {
+  const values = [];
+  for (const mode of [undefined, 'history', 'project']) {
+    const c = await load(file + suffix(mode));
+    if (c) values.push({...c, mode});
+  }
+  if (values.length > 1) throw Error('Найдены разные режимы одного разговора. Подключение остановлено.');
+  return values[0];
+}
+// Explicit idle migration: same registration, one atomic path change. A downgraded
+// extension cannot interpret the separated queue binding as a direct execution grant.
+export async function moveToProject(file, expected, canMove) {
+  const current = await binding(file);
+  if (
+    !current ||
+    current.mode ||
+    !['agent', 'install_id', 'key_id', 'secret', 'url'].every((k) => current[k] === expected[k])
+  )
+    throw Error('Привязка изменилась. Переход отменён.');
+  if (!canMove()) throw Error('Разговор или ход изменился. Переход отменён.');
+  renameSync(file, file + '.project');
+  return {...current, mode: 'project'};
+}
 export async function save(root, file, config) {
   // Older extensions must not mistake a view-only grant for permission to execute tasks.
-  const history = file + '.history';
-  if (await load(config.mode === 'history' ? file : history))
+  const previous = await binding(file);
+  if (previous && previous.mode !== config.mode)
     throw Error('Сначала отключите прежнюю привязку через /bax-disconnect.');
-  if (config.mode === 'history') file = history;
+  file += suffix(config.mode);
   const dir = join(root, 'bax-pi');
   await mkdir(dir, {recursive: true, mode: 0o700});
   // One stable install identity for all sessions. The exclusive create is the claim.

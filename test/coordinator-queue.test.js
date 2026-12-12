@@ -98,6 +98,7 @@ if (process.env.BAX_QUEUE_TEST_WORKER === '1' && process.send) {
     assert.equal(await owner.call('settle', next, task.client, mail.digest, 'accepted'), false);
     assert.equal(await owner.call('settle', next, task.client, mail.digest, 'accepted', 'other'), false);
     assert.equal(await owner.call('settle', next, task.client, mail.digest, 'accepted', proof), true);
+    assert.equal(await owner.call('settle', next, task.client, mail.digest, 'accepted', proof), false); // no second notification
     assert.equal(await owner.call('settle', next, task.client, mail.digest, 'rejected', proof), false);
     assert.equal(await owner.call('enqueue', next, task), 'accepted');
     // The same remote command can return when the formerly idle worker is now busy.

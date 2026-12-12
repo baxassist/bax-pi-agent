@@ -31,6 +31,8 @@ if (process.env.BAX_TEST_OWNER === '1' && process.send) {
       case 'detach':
         owner.detach(leases.get(window));
         break;
+      case 'update':
+        return process.send(owner.update(leases.get(window), ...input));
       case 'claim':
         return process.send(owner.claim(leases.get(window), ...input));
       case 'settle':
@@ -80,6 +82,7 @@ if (process.env.BAX_TEST_OWNER === '1' && process.send) {
     assert.throws(() => new ProjectOwner(dir, registration), /locked/);
     await owner.call('attach', 'win1', 'A');
     await owner.call('attach', 'win2', 'B');
+    assert.equal(await owner.call('update', 'win1', true), false, 'a second window still uses this owner');
     await owner.call('report', 'win1', {...trust, turn: 'run1'});
     await owner.call('report', 'win2', trust);
     assert.equal(await owner.call('enqueue', 'A', 'next', payload), 'queued');
@@ -99,7 +102,15 @@ if (process.env.BAX_TEST_OWNER === '1' && process.send) {
     await owner.call('report', 'win5', {...trust, executor: null});
     assert.equal(await owner.call('claim', 'win5', 'next'), null);
     await owner.call('report', 'win5', trust);
+    await owner.call('detach', 'win4');
+    assert.equal(await owner.call('update', 'win5', true), false, 'payload still awaiting dispatch');
     const mail = await owner.call('claim', 'win5', 'next');
+    assert.equal(
+      await owner.call('update', 'win5', true),
+      false,
+      'lost receipt cannot be discarded during an upgrade'
+    );
+    await owner.call('attach', 'win4', 'B');
     assert.equal(mail.text, payload.text);
     mail.proof = dispatchProof(mail); // Controlled worker; the native test must read the persisted entry.
     await owner.call('report', 'win4', trust);
@@ -123,5 +134,12 @@ if (process.env.BAX_TEST_OWNER === '1' && process.send) {
     assert.equal(await owner.call('claim', 'win6', 'next'), null);
     await owner.call('report', 'win6', trust);
     assert.equal(await owner.call('enqueue', 'A', 'next', pending), 'rejected');
+    assert.equal(await owner.call('update', 'win6', true), true);
+    assert.equal(
+      await owner.call('enqueue', 'A', 'next', {...payload, client: 'during-upgrade'}),
+      'updating'
+    );
+    assert.equal(await owner.call('update', 'win6', false), true);
+    assert.equal(await owner.call('enqueue', 'A', 'next', {...payload, client: 'after-upgrade'}), 'queued');
     await owner.kill();
   });

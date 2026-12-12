@@ -1,11 +1,9 @@
 // Local opt-in reader for the project coordinator. No relay fallback: a reader never
 // gains write access if the owner exits, rejects a worker, or runs a different version.
 import {createConnection} from 'node:net';
-import {spawn} from 'node:child_process';
+import {launchOwner, ownerProgram} from './launch-owner.js';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
-import {join, dirname, isAbsolute} from 'node:path';
-import {access} from 'node:fs/promises';
 import {endpoint, jsonWire, proof} from './owner-wire.js';
 
 export class OwnerReader {
@@ -23,8 +21,7 @@ export class OwnerReader {
   async start() {
     const signal = this.#controller.signal;
     try {
-      if (!isAbsolute(this.entry) || typeof process.getuid !== 'function') throw Error('missing_owner');
-      await access(join(dirname(this.entry), 'owner-process.js'));
+      const program = await ownerProgram(this.entry);
       const path = await endpoint(this.directory, this.config);
       let attempts = 0;
       while (!signal.aborted) {
@@ -36,18 +33,7 @@ export class OwnerReader {
         }
         this.#status('offline');
         if (result === 'missing' && attempts % 10 === 0) {
-          const child = spawn(process.execPath, [join(dirname(this.entry), 'owner-process.js')], {
-            cwd: this.directory,
-            detached: true,
-            stdio: ['pipe', 'ignore', 'ignore'],
-            env: {PATH: process.env.PATH},
-          });
-          child.on('error', () => {});
-          child.stdin.on('error', () => {});
-          child.stdin.end(
-            JSON.stringify({directory: this.directory, config: this.config, identity: this.identity})
-          );
-          child.unref();
+          launchOwner(program, this.directory, this.config, this.identity);
         }
         attempts = result === 'lost' ? 0 : attempts + 1;
         await delay(Math.min(1000, 100 + attempts * 50), undefined, {signal});

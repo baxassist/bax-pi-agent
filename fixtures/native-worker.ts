@@ -1,6 +1,7 @@
 // Loopback fixture only: the account is supplied by the test, not attested by pi.
 // This entry is never listed in the package manifest and accepts no production config.
 import {readFile} from 'node:fs/promises';
+import manifest from '../package.json' with {type:'json'};
 import {join} from 'node:path';
 import {connectWorker} from '../owner-worker.js';
 import {offerNativeNext, reconcileNative} from '../native-delivery.js';
@@ -21,7 +22,7 @@ export default function (pi) {
           worker = await connectWorker(
             directory,
             config,
-            {session, version: 'native-test'},
+            {session, version: manifest.version},
             () => {
               ctx.ui.notify('fixture:wake', 'info');
               void pump?.wake();

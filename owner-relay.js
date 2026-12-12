@@ -1,5 +1,7 @@
 // One authenticated relay connection per ProjectOwner, not per attached window. Local
 // worker adapters are private. They never get the registration or a raw socket writer.
+import {windowControls, projectLive} from './project-commands.js';
+import {uuid} from './registration.js';
 import {Relay} from './relay.js';
 
 export class OwnerRelay {
@@ -27,7 +29,8 @@ export class OwnerRelay {
     );
   }
   attach(session, worker) {
-    const lease = this.#owner.attach(session);
+    const lease = this.#owner.attach(session),
+      permissions = new Set();
     if (worker.nativeNext) this.#nativeProject = true;
     this.#workers.set(session, {lease, worker});
     if (this.#online) {
@@ -35,9 +38,18 @@ export class OwnerRelay {
       if (this.#owner.list().selected === session) this.#announce();
     }
     return {
+      update: (begin) => this.#owner.update(lease, begin),
       report: (state) => {
         const wasVerified = !!lease.route;
-        this.#owner.report(lease, state);
+        for (const {client} of this.#owner.report(lease, state))
+          this.#relay.send?.('error', {
+            session,
+            rid: this.#owner.voiceBinding(session, client)?.job ?? client,
+            operation: 'run',
+            code: 'delivery_rejected',
+            delivery: 'rejected',
+            message: 'Ветка, ход или исполнитель изменились до выдачи. Задача не выполнялась.',
+          });
         if (
           this.#nativeProject &&
           this.#online &&
@@ -50,17 +62,34 @@ export class OwnerRelay {
         if (
           this.#workers.get(session)?.lease !== lease ||
           this.#owner.list().selected !== session ||
-          !this.#historyOnly ||
-          !['delta', 'message', 'done', 'status'].includes(type)
+          !(this.#historyOnly || worker.nativeNext) ||
+          !(
+            ['delta', 'message', 'done', 'status'].includes(type) ||
+            (worker.nativeTurns && projectLive.includes(type))
+          )
         )
           return false;
+        if (type === 'question' && fields.kind === 'permission' && uuid.test(fields.question_id))
+          permissions.add(fields.question_id);
+        if (type === 'question.resolved') permissions.delete(fields.question_id);
         return this.#relay.send?.(type, {...fields, v: 1, type, session});
       },
       // Called only at a safe boundary by the addressed worker. Given to this worker only.
       claim: (kind) => this.#owner.claim(lease, kind),
       unconfirmed: (after) => this.#owner.unconfirmed(lease, after),
       settle: (receipt, outcome) => {
+        const voice = this.#owner.voiceBinding(session, receipt.client);
+        if (voice && (voice.job !== receipt.voiceJob || !uuid.test(receipt.turn_id))) return false;
         if (!this.#owner.settle(lease, receipt, outcome)) return false;
+        if (voice && outcome === 'accepted') {
+          this.#relay.send?.('voice.accepted', {
+            session,
+            rid: voice.job,
+            client_id: receipt.client,
+            turn_id: receipt.turn_id,
+          });
+          return true;
+        }
         if (outcome === 'accepted') this.#relay.send?.('run.received', {session, rid: receipt.client});
         else
           this.#relay.send?.('error', {
@@ -74,6 +103,11 @@ export class OwnerRelay {
         return true;
       },
       detach: () => {
+        // These are one-time grants in the lost process. Close their outstanding UI
+        // cards by original address; never let a late button authorize its successor.
+        for (const question_id of permissions)
+          this.#relay.send?.('question.resolved', {session, question_id, delivery: 'rejected'});
+        permissions.clear();
         this.#owner.detach(lease);
         this.#workers.delete(session);
         if (this.#owner.list().selected === session) this.#announce();
@@ -108,9 +142,20 @@ export class OwnerRelay {
       const verified = !!(row?.worker.nativeNext && row.lease.route);
       this.#relay.send?.('caps', {
         mode: 'project',
-        supports: ['sessions.list', 'session.select', 'history', ...(verified ? ['run'] : [])],
+        supports: [
+          'sessions.list',
+          'session.select',
+          'history',
+          ...(verified
+            ? [
+                'run',
+                ...(row.worker.nativeTurns ? [...windowControls, 'files.read.index', 'attachments'] : []),
+              ]
+            : []),
+        ],
         live_sessions_only: true,
         readonly: !verified,
+        voice_jobs: !!(verified && row.worker.nativeTurns),
         ...(!verified && {
           readonly_reason: row
             ? 'Исполнитель выбранного окна не подтверждён. Задачи не принимаются.'
@@ -172,7 +217,13 @@ export class OwnerRelay {
       return;
     }
     const session = f.session || (f.type === 'subscribe' ? selected : null);
-    if (!session || session !== selected)
+    const lookup =
+      this.#nativeProject && f.type === 'voice.status' && uuid.test(f.rid) && uuid.test(f.client_id);
+    if (
+      !session ||
+      (session !== selected && !lookup) ||
+      (f.expected_session !== undefined && f.expected_session !== session)
+    )
       return reject('stale_selection', 'Команда относится к другому разговору.');
     if (this.#nativeProject && f.type === 'subscribe') this.#announce();
     if (this.#historyOnly) {
@@ -181,22 +232,52 @@ export class OwnerRelay {
       if (f.type === 'subscribe') this.#announce();
     }
     const target = this.#workers.get(session);
+    if (lookup) {
+      const voice = this.#owner.voiceBinding(session, f.client_id);
+      if (!voice || !target || voice.state !== 'accepted')
+        return reply('voice.status', {
+          session,
+          rid: f.rid,
+          client_id: f.client_id,
+          turn_id: '',
+          status:
+            voice?.state === 'queued'
+              ? 'queued'
+              : voice?.state === 'uncertain' && target?.lease.voiceClaims.has(f.client_id)
+                ? 'awaitingReceipt'
+                : 'unknown',
+        });
+    }
     if (!target) return reject('agent_offline', 'Выбранное окно pi не подключено.');
+    if (
+      target.worker.nativeTurns &&
+      !lookup &&
+      !['subscribe', 'history', 'run'].includes(f.type) &&
+      (!windowControls.includes(f.type) || !target.lease.route)
+    )
+      return reject('unsupported', 'Команда недоступна выбранному окну.');
     if (f.type === 'run') {
       // The worker validates the wire format and binds ordinary text to the active turn;
       // it must not start a model in prepare(). Then commit before notifying it to pull.
-      if (f.voice_job_id || !f.rid || (f.client_id !== undefined && f.client_id !== f.rid))
+      if (
+        !f.rid ||
+        (f.voice_job_id !== undefined
+          ? !target.worker.nativeTurns || !uuid.test(f.client_id) || f.voice_job_id !== f.rid
+          : f.client_id !== undefined && f.client_id !== f.rid)
+      )
         return reject(
           'unsupported',
           'Эта версия координатора принимает только адресные текстовые задачи с вложениями.'
         );
       const intent = target.worker.prepare(f);
-      if (target.worker.nativeNext && intent?.kind === 'correction')
+      if (target.worker.nativeNext && !target.worker.nativeTurns && intent?.kind === 'correction')
         return reject('unsupported', 'Уточнение текущего хода пока недоступно через координатор.');
-      if (!intent || intent.payload.client !== f.rid)
+      if (!intent || intent.payload.client !== (f.voice_job_id ? f.client_id : f.rid))
         return reject('validation_error', 'Не удалось проверить адрес задачи.');
       const state = this.#owner.enqueue(session, intent.kind, intent.payload);
+      if (state === 'updating') return reject('updating', 'Идёт обновление. Задача не принята.');
       if (state === 'queued') {
+        if (f.voice_job_id) reply('voice.queued', {session, rid: f.rid, client_id: f.client_id});
         target.worker.wake();
         return;
       }
@@ -208,6 +289,7 @@ export class OwnerRelay {
           code: 'message_queued',
           message: 'Сообщение остаётся в исходной очереди.',
         });
+      if (state === 'accepted' && f.voice_job_id) return this.#onFrame({...f, type: 'voice.status'}, reply);
       if (state === 'accepted') return reply('run.received', {session, rid: f.rid});
       if (state === 'uncertain')
         return reply('error', {
@@ -223,6 +305,13 @@ export class OwnerRelay {
         'Задача не передана исполнителю.'
       );
     }
+    if (target.worker.nativeTurns && f.type === 'cancel') {
+      const turn = target.lease.turn;
+      if (!turn || (f.expected_turn !== undefined && f.expected_turn !== turn))
+        return reject('stale_turn', 'Исходный ход уже не активен.');
+      // Do not let asynchronous validation at the window cancel a later turn.
+      f = {...f, expected_turn: turn};
+    }
     // Never let an old worker impersonate the newly selected session. The reply closure
     // is also scoped by Relay to the authenticated connection on which f arrived.
     const epoch = this.#selectionEpoch;
@@ -230,8 +319,9 @@ export class OwnerRelay {
       if (
         (this.#historyOnly && !['message', 'history.done', 'error'].includes(type)) ||
         this.#workers.get(session) !== target ||
-        epoch !== this.#selectionEpoch ||
-        this.#owner.list().selected !== session
+        (lookup
+          ? type !== 'voice.status' || fields.client_id !== f.client_id || fields.rid !== f.rid
+          : epoch !== this.#selectionEpoch || this.#owner.list().selected !== session)
       )
         return false;
       return reply(type, {...fields, v: 1, type, session});

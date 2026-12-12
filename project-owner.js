@@ -7,6 +7,7 @@ export class ProjectOwner {
   #queue;
   #workers = new Map();
   #selected = null;
+  #updating = null;
   constructor(directory, registration) {
     this.#queue = new CoordinatorQueue(directory, registration);
     try {
@@ -18,9 +19,15 @@ export class ProjectOwner {
     }
   }
   attach(session) {
-    if (typeof session !== 'string' || !session.length || session.length > 512 || this.#workers.has(session))
+    if (
+      this.#updating ||
+      typeof session !== 'string' ||
+      !session.length ||
+      session.length > 512 ||
+      this.#workers.has(session)
+    )
       throw Error('Session is already attached or invalid');
-    const lease = {session, route: null};
+    const lease = {session, route: null, voiceClaims: new Set()};
     this.#workers.set(session, lease);
     // Do not silently select a different conversation when one window is closed.
     if (this.#selected === null) this.#select(session);
@@ -31,6 +38,7 @@ export class ProjectOwner {
   }
   detach(lease) {
     this.#verify(lease);
+    if (this.#updating === lease) this.#updating = null;
     this.#workers.delete(lease.session);
   }
   list() {
@@ -50,13 +58,26 @@ export class ProjectOwner {
   report(lease, {branch, executor, turn}) {
     this.#verify(lease);
     lease.route = null;
+    let rejected = [];
     if (executor && branch) {
-      this.#queue.retainVerified(lease.session, branch, executor, turn);
+      rejected = this.#queue.retainVerified(lease.session, branch, executor, turn);
       lease.route = {session: lease.session, branch, executor};
     }
     lease.turn = turn;
+    return rejected;
+  }
+  update(lease, begin) {
+    this.#verify(lease);
+    if (!begin) {
+      if (this.#updating === lease) this.#updating = null;
+      return true;
+    }
+    if (this.#workers.size !== 1 || lease.turn || this.#queue.hasOutstanding()) return false;
+    this.#updating = lease;
+    return true;
   }
   enqueue(session, kind, payload) {
+    if (this.#updating) return 'updating';
     if (session !== this.#selected) return 'stale_selection';
     const lease = this.#workers.get(session);
     if (!lease?.route) return 'unverified_worker';
@@ -73,6 +94,7 @@ export class ProjectOwner {
     if (!lease.route || (kind === 'correction' ? !lease.turn : lease.turn)) return null;
     const address = {...lease.route, kind, turn: lease.turn};
     const mail = this.#queue.take(address);
+    if (mail?.voiceJob) lease.voiceClaims.add(mail.client);
     return mail && {...mail, address};
   }
   unconfirmed(lease, after) {
@@ -89,7 +111,12 @@ export class ProjectOwner {
       address.branch !== lease.route.branch
     )
       return false;
-    return this.#queue.settle(address, client, digest, outcome, proof);
+    const ok = this.#queue.settle(address, client, digest, outcome, proof);
+    if (ok) lease.voiceClaims.delete(client);
+    return ok;
+  }
+  voiceBinding(session, client) {
+    return this.#queue.voiceBinding(session, client);
   }
   close() {
     this.#workers.clear();

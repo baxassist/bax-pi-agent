@@ -28,7 +28,7 @@ function check(ok: unknown, message: string): asserts ok {
 async function git(cwd: string, ...args: string[]) {
   const {stdout} = await exec('git', ['-C', cwd, ...args], {
     timeout: 30000,
-    maxBuffer: 128 * 1024,
+    maxBuffer: 512 * 1024, // Includes the shipped bundle for the isolated preflight.
     env: {...process.env, GIT_TERMINAL_PROMPT: '0'},
   });
   return stdout.trim();
@@ -183,6 +183,7 @@ export function updates(
     busy: () => boolean;
     binding: () => Binding | undefined;
     live: () => void;
+    reserve?: () => Promise<false | (() => Promise<unknown>)>;
   }
 ) {
   let requested = false,
@@ -250,7 +251,14 @@ export function updates(
       }
       running = true;
       const owner = generation;
+      let release: false | (() => Promise<unknown>) | undefined;
       try {
+        release = await options.reserve?.();
+        check(
+          release !== false,
+          'Обновление не начато: другое окно, активная задача или неподтверждённая доставка. Регистрация и пакет не изменены.'
+        );
+        if (generation !== owner || !safe(ctx)) return;
         const installed = target ?? (await install(pi, ctx, loaded));
         if (generation !== owner) return;
         target = installed;
@@ -290,6 +298,7 @@ export function updates(
           );
         }
       } finally {
+        if (release) await release().catch(() => {});
         if (generation === owner) running = false;
       }
     },

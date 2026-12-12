@@ -56,10 +56,18 @@ export async function listenOwner(directory, config, identity, onIdle = () => {}
         readState = workerState(msg.state);
         handle = bridge.attach(msg.session, {
           nativeNext: identity.mode !== 'history' && msg.native_next === true,
+          nativeTurns: identity.mode !== 'history' && msg.native_turns === true,
           title: (typeof msg.title === 'string' && msg.title.trim().slice(0, 160)) || 'Разговор pi',
           state: () => (identity.mode === 'history' ? readState : turn ? 'busy' : 'ready'),
           status: (s) => send({event: 'status', state: s}),
           prepare: (f) => {
+            if (
+              msg.native_turns &&
+              ['busy', 'waiting'].includes(readState) &&
+              !turn &&
+              !nextPrefix.test(f.text)
+            )
+              return null;
             try {
               taskContent({...f, text: deliveredText(f.text)});
             } catch {
@@ -67,7 +75,12 @@ export async function listenOwner(directory, config, identity, onIdle = () => {}
             }
             return {
               kind: turn && !nextPrefix.test(f.text) ? 'correction' : 'next',
-              payload: {client: f.rid, text: f.text, attachments: f.attachments},
+              payload: {
+                client: f.voice_job_id ? f.client_id : f.rid,
+                text: f.text,
+                attachments: f.attachments,
+                voiceJob: f.voice_job_id ?? null,
+              },
             };
           },
           wake: () => send({event: 'wake'}),
@@ -108,6 +121,9 @@ export async function listenOwner(directory, config, identity, onIdle = () => {}
           turn = msg.state.turn;
           result = true;
           break;
+        case 'update':
+          result = handle.update(msg.begin === true);
+          break;
         case 'claim':
           result = handle.claim(msg.kind);
           break;
@@ -127,7 +143,7 @@ export async function listenOwner(directory, config, identity, onIdle = () => {}
             clearTimeout(slot.timer);
             pending.delete(msg.request);
           }
-          result = slot.reply(msg.type, msg.fields);
+          result = msg.last && msg.complete ? true : slot.reply(msg.type, msg.fields);
           break;
         }
         default:

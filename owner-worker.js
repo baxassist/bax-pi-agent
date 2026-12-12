@@ -3,15 +3,35 @@
 // do not silently reconnect a pending claim or turn a reader into a worker.
 import {createConnection} from 'node:net';
 import {randomUUID} from 'node:crypto';
+import {windowControls} from './project-commands.js';
 import {endpoint, jsonWire, proof} from './owner-wire.js';
 
-export async function connectWorker(directory, config, {session, version}, onWake, readHistory) {
+export async function connectWorker(
+  directory,
+  config,
+  {session, version},
+  onWake,
+  readHistory,
+  lifecycle = {}
+) {
   const path = await endpoint(directory, config);
   return new Promise((resolve, reject) => {
     const socket = createConnection(path),
       pending = new Map();
     let ready = false,
+      reason = 'rejected',
+      earlyStatus,
+      resolveClosed,
       challenged = false;
+    const closed = new Promise((resolve) => {
+      resolveClosed = resolve;
+    });
+    const stop = () => socket.destroy();
+    lifecycle.signal?.addEventListener('abort', stop, {once: true});
+    if (lifecycle.signal?.aborted) stop();
+    socket.on('error', (e) => {
+      if (['ENOENT', 'ECONNREFUSED'].includes(e.code)) reason = 'missing';
+    });
     const timer = setTimeout(() => socket.destroy(), 5000);
     function ask(op, fields) {
       if (!ready || socket.destroyed || pending.size >= 32)
@@ -26,7 +46,9 @@ export async function connectWorker(directory, config, {session, version}, onWak
     socket.once('close', () => {
       ready = false;
       clearTimeout(timer);
-      reject(Error('Owner unavailable or incompatible'));
+      lifecycle.signal?.removeEventListener('abort', stop);
+      resolveClosed();
+      reject(Object.assign(Error('Owner unavailable or incompatible'), {code: reason}));
       for (const {fail, deadline} of pending.values()) {
         clearTimeout(deadline);
         fail(Error('Worker disconnected'));
@@ -35,7 +57,10 @@ export async function connectWorker(directory, config, {session, version}, onWak
     });
     const send = jsonWire(socket, (msg) => {
       if (msg.event === 'challenge' && !challenged) {
-        if (msg.mode !== 'queue' || msg.protocol !== 3 || msg.version !== version) throw Error();
+        if (msg.mode !== 'queue' || msg.protocol !== 3 || msg.version !== version) {
+          reason = 'incompatible';
+          throw Error();
+        }
         challenged = true;
         send({
           op: 'attach',
@@ -43,6 +68,7 @@ export async function connectWorker(directory, config, {session, version}, onWak
           session,
           title: `Разговор ${session.slice(0, 8)}`,
           native_next: true,
+          native_turns: lifecycle.fullWindow === true,
           proof: proof(config.secret, msg.nonce, session, 'queue'),
         });
       } else if (msg.event === 'attached' && challenged && !ready && msg.session === session) {
@@ -50,12 +76,19 @@ export async function connectWorker(directory, config, {session, version}, onWak
         clearTimeout(timer);
         resolve({
           isCurrent: () => ready && !socket.destroyed,
-          close: () => socket.destroy(),
+          closed,
+          close: stop,
+          live: (type, fields) => ready && send({op: 'live', id: randomUUID(), type, fields}),
           report: (state) => ask('report', {state}),
+          update: (begin) => ask('update', {begin}),
           claim: (kind) => ask('claim', {kind}),
           unconfirmed: (after) => ask('unconfirmed', {after}),
           settle: (receipt, outcome) => ask('settle', {receipt, outcome}),
         });
+        if (earlyStatus) lifecycle.status?.(earlyStatus);
+      } else if (msg.event === 'status') {
+        if (ready) lifecycle.status?.(msg.state);
+        else earlyStatus = msg.state;
       } else if (ready && msg.event === 'frame') {
         const f = msg.frame;
         if (readHistory && f.session === session && ['subscribe', 'history'].includes(f.type)) {
@@ -69,6 +102,31 @@ export async function connectWorker(directory, config, {session, version}, onWak
             type: 'history.done',
             fields: {history_rid: f.rid},
           });
+          lifecycle.afterHistory?.();
+          return;
+        }
+        if (
+          lifecycle.control &&
+          f.session === session &&
+          (f.type === 'voice.status' || windowControls.includes(f.type))
+        ) {
+          let replied = false;
+          const reply = (type, fields) => {
+            replied = true;
+            return send({op: 'reply', request: msg.id, last: true, type, fields});
+          };
+          Promise.resolve(lifecycle.control(f, reply)).then(
+            () => {
+              if (!replied) send({op: 'reply', request: msg.id, last: true, complete: true});
+            },
+            () =>
+              reply('error', {
+                rid: f.rid,
+                operation: f.type,
+                code: 'unavailable',
+                message: 'Окно не подтвердило команду.',
+              })
+          );
           return;
         }
         // The staged next-task worker is not a general RPC proxy.

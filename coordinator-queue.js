@@ -46,6 +46,7 @@ export class CoordinatorQueue {
           state TEXT NOT NULL CHECK(state IN ('queued','uncertain','accepted','rejected')),
           payload BLOB, CHECK((payload IS NOT NULL) = (state='queued'))
         ); CREATE TABLE IF NOT EXISTS dispatch (seq INTEGER PRIMARY KEY, verifier TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS voice_binding(client TEXT PRIMARY KEY, job TEXT UNIQUE NOT NULL);
         CREATE INDEX IF NOT EXISTS waiting ON delivery(route, seq) WHERE state='queued';
         CREATE INDEX IF NOT EXISTS outstanding ON delivery(route) WHERE state='uncertain';`);
     } catch (e) {
@@ -94,6 +95,7 @@ export class CoordinatorQueue {
         // replace its route or grant another claim. The first dispatch decision is final.
         return old.state === 'queued' ? 'bound_elsewhere' : old.state;
       }
+      if (voiceJob && db.prepare('SELECT 1 FROM voice_binding WHERE job=?').get(voiceJob)) return 'conflict';
       const {n, bytes} = db
         .prepare(
           "SELECT count(*) n,coalesce(sum(length(payload)),0) bytes FROM delivery WHERE state='queued'"
@@ -106,6 +108,7 @@ export class CoordinatorQueue {
         digest,
         payload
       );
+      if (voiceJob) db.prepare('INSERT INTO voice_binding(client,job) VALUES(?,?)').run(client, voiceJob);
       return 'queued';
     });
   }
@@ -137,25 +140,39 @@ export class CoordinatorQueue {
     // Never return text/attachments. Only a native receipt with this digest can settle it.
     return this.#db
       .prepare(
-        `SELECT seq,client,digest,route,verifier FROM delivery LEFT JOIN dispatch USING(seq)
+        `SELECT seq,client,digest,route,verifier,job FROM delivery LEFT JOIN dispatch USING(seq) LEFT JOIN voice_binding USING(client)
       WHERE state='uncertain' AND seq>?
       AND json_extract(route,'$[0]')=? AND json_extract(route,'$[1]')=? AND json_extract(route,'$[2]')=?
       ORDER BY seq LIMIT 32`
       )
       .all(after, session, branch, executor)
-      .map(({seq, client, digest, route, verifier}) => {
+      .map(({seq, client, digest, route, verifier, job}) => {
         const [, , , kind, turn] = JSON.parse(route);
-        return {seq, client, digest, verifier, address: {session, branch, executor, kind, turn}};
+        return {
+          seq,
+          client,
+          digest,
+          verifier,
+          ...(job && {voiceJob: job}),
+          address: {session, branch, executor, kind, turn},
+        };
       });
+  }
+  voiceBinding(session, client) {
+    return this.#db
+      .prepare(
+        "SELECT job,state FROM delivery JOIN voice_binding USING(client) WHERE client=? AND json_extract(route,'$[0]')=?"
+      )
+      .get(client, session);
   }
   settle(address, client, digest, state, proof) {
     if (!['accepted', 'rejected'].includes(state)) throw Error('Invalid terminal receipt');
     if (typeof proof !== 'string' || !/^[a-f0-9]{64}$/.test(proof)) return false; // Pre-upgrade uncertain rows have no native witness.
     const changed = this.#db
       .prepare(
-        "UPDATE delivery SET state=? WHERE route=? AND client=? AND digest=? AND state IN ('uncertain',?) AND EXISTS (SELECT 1 FROM dispatch WHERE seq=delivery.seq AND verifier=?)"
+        "UPDATE delivery SET state=? WHERE route=? AND client=? AND digest=? AND state='uncertain' AND EXISTS (SELECT 1 FROM dispatch WHERE seq=delivery.seq AND verifier=?)"
       )
-      .run(state, routeKey(address), client, digest, state, payloadDigest(proof));
+      .run(state, routeKey(address), client, digest, payloadDigest(proof));
     return changed.changes === 1;
   }
   // A confirmed branch/turn invalidation must never expose an old correction to another turn.
@@ -173,9 +190,12 @@ export class CoordinatorQueue {
     return this.#db
       .prepare(
         `UPDATE delivery SET state='rejected',payload=NULL WHERE state='queued'
-      AND json_extract(route,'$[0]')=? AND route NOT IN (?,?)`
+      AND json_extract(route,'$[0]')=? AND route NOT IN (?,?) RETURNING client`
       )
-      .run(session, next, correction).changes;
+      .all(session, next, correction);
+  }
+  hasOutstanding() {
+    return !!this.#db.prepare("SELECT 1 FROM delivery WHERE state IN ('queued','uncertain') LIMIT 1").get();
   }
   ownProject() {
     // The OS releases this file lock even on SIGKILL. No stale PID parsing/unlink race.
