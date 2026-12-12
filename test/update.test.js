@@ -64,6 +64,7 @@ for (const [projectLocal, coordinated] of [
         'native-pump.js',
         'native-route.js',
         'native-name.js',
+        'terminal-tasks.js',
         'managed-admission.js',
         'managed-host.js',
         'managed-profile.js',

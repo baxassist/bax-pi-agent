@@ -224,9 +224,11 @@ export async function ticket(root, cwd, session, nonce) {
   const config = await binding(await bindingFile(root, cwd, data.source));
   if (config?.mode !== 'project' || sign !== mac(config, 'ticket', data))
     throw Error('Исходная регистрация изменилась.');
-  if (!nonce || mac(config, 'launch-once', nonce) !== data.nonceHash) {
-    if ((await privateText(file + '.activated')) !== mac(config, 'activated', data))
-      throw Error('Создание этого окна не подтверждено.');
+  if (nonce) {
+    if (mac(config, 'launch-once', nonce) !== data.nonceHash) throw Error('Запуск не подтверждён.');
+    await writeFile(file + '.claimed', data.nonceHash, {flag: 'wx', mode: 0o600});
+  } else if ((await privateText(file + '.activated')) !== mac(config, 'activated', data)) {
+    throw Error('Создание этого окна не подтверждено.');
   }
   return {data, config};
 }

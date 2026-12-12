@@ -83,9 +83,10 @@ export class ProjectWindow {
             turn !== this.handlers.turn()
           )
             return null;
-          const allowed=(!this.handlers.expectedExecutor || executor===this.handlers.expectedExecutor) ? executor : null;
+          const allowed =
+            !this.handlers.expectedExecutor || executor === this.handlers.expectedExecutor ? executor : null;
           this.verified = !!allowed;
-          return {session, branch, turn, executor:allowed,launchProof:this.handlers.launchProof};
+          return {session, branch, turn, executor: allowed, launchProof: this.handlers.launchProof};
         };
         this.#route = route;
         this.#pump = nativePump(
@@ -133,8 +134,12 @@ export class ProjectWindow {
     }
     return !!(await w.update(begin));
   }
+  async address() {
+    const r = this.online && this.verified ? await this.#route?.() : null;
+    return r?.executor ? {session: r.session, branch: r.branch, executor: r.executor} : null;
+  }
   async executor() {
-    return this.online && this.verified ? (await this.#route?.())?.executor : null;
+    return (await this.address())?.executor ?? null;
   }
   async correction(turn) {
     const worker = this.#worker;
@@ -162,12 +167,12 @@ export class ProjectWindow {
     void this.#pump?.settled();
   }
   offered(details) {
-    if (details?.coordinator_receipt) {
+    if (details?.coordinator_receipt || details?.choice_receipt) {
       const next = {branch: details.coordinator_branch, executor: details.coordinator_executor};
       if (this.#guard && (this.#guard.executor !== next.executor || this.#guard.branch !== next.branch))
         this.#guard = {};
       else this.#guard ??= next;
-      this.#proofs.add(details.coordinator_receipt);
+      this.#proofs.add(details.coordinator_receipt ?? details.choice_receipt);
     }
   }
   inspectHeaders(headers, ctx) {

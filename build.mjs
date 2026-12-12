@@ -11,6 +11,7 @@ export async function buildEntry(root, check = false) {
     entryPoints: ['extension.ts'],
     bundle: true,
     minifyIdentifiers: true,
+    minifyWhitespace: true,
     minifySyntax: true, // keep the entry within the preflight limit of installed 0.1.3
     format: 'esm',
     platform: 'node',

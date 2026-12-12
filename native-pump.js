@@ -2,7 +2,16 @@
 // window. No polling, public registration command, provider-name fallback or replay.
 import {offerNativeNext, reconcileNative} from './native-delivery.js';
 
-export function nativePump(pi, manager, worker, verifiedRoute, isIdle, uploadDirectory, onError, creationEnabled) {
+export function nativePump(
+  pi,
+  manager,
+  worker,
+  verifiedRoute,
+  isIdle,
+  uploadDirectory,
+  onError,
+  creationEnabled
+) {
   let closed = false,
     running = false,
     again = false,
@@ -19,7 +28,7 @@ export function nativePump(pi, manager, worker, verifiedRoute, isIdle, uploadDir
       const r = await verifiedRoute();
       return current() && r && ['session', 'branch', 'executor', 'turn'].every((k) => r[k] === route[k]);
     };
-    await worker.report({...route,create:(await creationEnabled?.()) || false});
+    await worker.report({...route, ...(await creationEnabled?.())});
     if (!(await same())) return;
     await reconcileNative(manager, worker, same);
     if (!(await same()) || offered || !isIdle() || route.turn !== null) return;

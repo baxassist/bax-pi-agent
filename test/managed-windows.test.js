@@ -85,7 +85,9 @@ test('local grant and activation bind source key, executor, policy, trust, file 
   await assert.rejects(issueTicket(params));
   await assert.rejects(ticket(root, cwd, session));
   assert.equal((await ticket(root, cwd, session, once.nonce)).data.source, source);
+  await assert.rejects(ticket(root, cwd, session, once.nonce));
   await once.activate();
+  await assert.rejects(ticket(root, cwd, session, randomUUID()));
   assert.equal((await ticket(root, cwd, session)).data.feed, params.feed);
   assert.equal(await ticket(root, cwd, randomUUID()), null);
   const path = join(base, 'native.jsonl');

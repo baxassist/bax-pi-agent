@@ -71,14 +71,16 @@ export class ManagedWindows {
   async profile() {
     return windowProfile(this.pi, this.ctx, this.entry, this.root, this.gates(), this.config);
   }
-  async enabled() {
+  async abilities() {
     try {
       const p = await this.profile();
-      return this.current() && (await permission(dirname(this.file), this.config, p))
-        ? fingerprint(this.config, p)
-        : false;
+      if (!this.current()) return {};
+      return {
+        background: true,
+        create: (await permission(dirname(this.file), this.config, p)) ? fingerprint(this.config, p) : false,
+      };
     } catch {
-      return false;
+      return {};
     }
   }
   async resumeProfile(feed) {
@@ -95,7 +97,7 @@ export class ManagedWindows {
       dirname(this.file),
       this.config,
       on ? await this.profile() : null,
-      on ? 'enable' : 'disable',
+      on ? 'enable' : 'disable'
     );
   }
   async prepare(f) {
@@ -133,7 +135,7 @@ export class ManagedWindows {
         p,
         f.child,
         launch.nonce,
-        launch.path,
+        launch.path
       );
       await job.process.ready;
       return createHash('sha256').update(launch.nonce).digest('hex');

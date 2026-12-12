@@ -8,6 +8,8 @@ export const windowControls = [
   'files.list',
   'files.read',
   'context.get',
+  'background.get',
+  'background.stop',
   'session.status.get',
   'session.rename',
   'session.close',

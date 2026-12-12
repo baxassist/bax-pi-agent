@@ -3,11 +3,18 @@ import {unlink} from 'node:fs/promises';
 import {dirname, join} from 'node:path';
 import {projectLive} from './project-commands.js';
 import {ProjectWindow} from './project-window.js';
+import {TerminalTasks} from './terminal-tasks.js';
 import {ManagedWindows} from './managed-windows.js';
-import {ticket,windowProfile,fingerprint} from './managed-admission.js';
+import {ticket, windowProfile, fingerprint} from './managed-admission.js';
 import {renameNative} from './native-name.js';
 import {OwnerReader} from './owner-reader.js';
-import {getAgentDir, type ExtensionAPI, type ExtensionContext} from '@earendil-works/pi-coding-agent';
+import {
+  createLocalBashOperations,
+  SettingsManager,
+  getAgentDir,
+  type ExtensionAPI,
+  type ExtensionContext,
+} from '@earendil-works/pi-coding-agent';
 import {getSupportedThinkingLevels} from '@earendil-works/pi-ai/models';
 import {Type} from 'typebox';
 import manifest from './package.json';
@@ -49,9 +56,22 @@ export default function (pi: ExtensionAPI) {
     file = '',
     link: Relay | undefined;
   let reader: OwnerReader | undefined, project: ProjectWindow | undefined;
-  let factory: ManagedWindows | undefined, managed: {source:string;executor:string;feed:string;gates:boolean;profile:string} | undefined;
+  let factory: ManagedWindows | undefined,
+    managed: {source: string; executor: string; feed: string; gates: boolean; profile: string} | undefined;
   let managedProof: string | undefined;
-  const entryPath=()=>pi.getCommands().find(cmd=>cmd.name==='bax-connect' && cmd.source==='extension')?.sourceInfo?.path ?? '';
+  let terminals = new TerminalTasks(),
+    nativeShell = false;
+  const defaultShell = (c: ExtensionContext) => {
+    try {
+      const settings = SettingsManager.create(c.cwd, getAgentDir(), {projectTrusted: c.isProjectTrusted()});
+      return settings.drainErrors().length === 0 && !settings.getShellPath();
+    } catch {
+      return false;
+    }
+  };
+  const entryPath = () =>
+    pi.getCommands().find((cmd) => cmd.name === 'bax-connect' && cmd.source === 'extension')?.sourceInfo
+      ?.path ?? '';
   const connected = () => !!(link?.send || reader?.online || project?.online);
   let compacting = false,
     gates = false,
@@ -217,11 +237,14 @@ export default function (pi: ExtensionAPI) {
           e.data &&
           typeof e.data === 'object' &&
           'question_id' in e.data &&
-          typeof e.data.question_id === 'string'
+          typeof e.data.question_id === 'string' &&
+          (!(e.data as any).address || (e.data as any).address.session === session)
         )
           questions.set(e.data.question_id, e.data);
         if (e.customType === 'bax.pi.group' && Array.isArray(e.data))
-          for (const q of e.data) if (uuid.test(q?.question_id)) questions.set(q.question_id, q);
+          for (const q of e.data)
+            if (uuid.test(q?.question_id) && (!q.address || q.address.session === session))
+              questions.set(q.question_id, q);
         if (e.customType === 'bax.pi.group.answer' && typeof (e.data as {id?: string})?.id === 'string')
           questions.delete((e.data as {id: string}).id);
         if (e.customType === 'bax.pi.resolved' && typeof e.data === 'string') questions.delete(e.data);
@@ -231,7 +254,7 @@ export default function (pi: ExtensionAPI) {
   function card(replay = false) {
     const q = approval?.card ?? questions.values().next().value;
     if (q) {
-      const {run: _owner, ...fields} = q;
+      const {run: _owner, address: _route, ...fields} = q;
       if (send('question', {...fields, replay: replay || shown.has(q.question_id)})) shown.add(q.question_id);
     }
   }
@@ -266,7 +289,10 @@ export default function (pi: ExtensionAPI) {
   function snapshot(force = false) {
     const raw = approval?.card ?? questions.values().next().value;
     const q = raw ? {...raw} : null;
-    if (q) delete q.run;
+    if (q) {
+      delete q.run;
+      delete q.address;
+    }
     return view.snapshot(
       {
         state: reportedState,
@@ -311,6 +337,7 @@ export default function (pi: ExtensionAPI) {
     content: any;
     client?: string;
     answer?: string;
+    choiceGuard?: {choice_receipt: string; coordinator_branch: string; coordinator_executor: string};
     run: string;
     model: string;
     size: number;
@@ -334,6 +361,7 @@ export default function (pi: ExtensionAPI) {
       digest: intents.get(m.rid),
       ...(m.client && {voice_client: m.client}),
       ...(m.answer && {answer: m.answer}),
+      ...m.choiceGuard,
     };
   }
   function discard(
@@ -719,6 +747,27 @@ export default function (pi: ExtensionAPI) {
           !uuid.test(f.rid)
         )
           return reject('Нет такого открытого вопроса или ответа.');
+        const window = project,
+          address = q.address;
+        let choiceGuard;
+        if (window || address) {
+          const route = await window?.address();
+          if (
+            !route ||
+            !address ||
+            window !== project ||
+            questions.get(q.question_id) !== q ||
+            address.session !== session ||
+            address.branch !== route.branch ||
+            address.executor !== route.executor
+          )
+            return reject('Вопрос относится к другому окну или исполнителю.', 'stale_question');
+          choiceGuard = {
+            choice_receipt: randomUUID(),
+            coordinator_branch: route.branch,
+            coordinator_executor: route.executor,
+          };
+        }
         if (pending.has(f.rid)) return;
         if (pending.size >= 32) return reject('Очередь pi заполнена.');
         if (runId && q.run !== runId)
@@ -756,11 +805,12 @@ export default function (pi: ExtensionAPI) {
             rid: f.rid,
             content,
             answer: q.question_id,
+            choiceGuard,
             run: runId,
             model: modelID(ctx.model),
             size: Buffer.byteLength(content),
           });
-        } else if (ctx.isIdle()) queue(f.rid, content, {answer: q.question_id});
+        } else if (ctx.isIdle()) queue(f.rid, content, {answer: q.question_id, ...choiceGuard});
         else return reject('Ход меняется. Ответ не отправлен.');
         return;
       }
@@ -782,7 +832,8 @@ export default function (pi: ExtensionAPI) {
     invalidateBranch();
     void power?.close();
     power = undefined;
-    factory?.stop();factory=undefined;
+    factory?.stop();
+    factory = undefined;
     project?.stop();
     project = undefined;
     reader?.stop();
@@ -804,12 +855,27 @@ export default function (pi: ExtensionAPI) {
       const entry = pi.getCommands().find((cmd) => cmd.name === 'bax-connect' && cmd.source === 'extension')
         ?.sourceInfo?.path;
       if (config.mode === 'project') {
-        const source=managed?.source ?? session, bound=identity;
-        factory=new ManagedWindows(pi,ctx,entry ?? '',getAgentDir(),file,config,()=>gates,()=>project?.executor(),()=>identity===bound,source);
+        const source = managed?.source ?? session,
+          bound = identity;
+        factory = new ManagedWindows(
+          pi,
+          ctx,
+          entry ?? '',
+          getAgentDir(),
+          file,
+          config,
+          () => gates,
+          () => project?.executor(),
+          () => identity === bound,
+          source
+        );
         project = new ProjectWindow(pi, ctx, dirname(file), file, config, entry ?? '', manifest.version, {
-          creationEnabled:()=>factory?.enabled(),
-          expectedExecutor:managed?.executor,
-          launchProof:managedProof,
+          creationEnabled: async () => {
+            const a = await factory?.abilities();
+            return {...a, background: a?.background === true && nativeShell};
+          },
+          expectedExecutor: managed?.executor,
+          launchProof: managedProof,
           afterHistory: () => {
             card(true);
             if (project?.verified) {
@@ -826,33 +892,125 @@ export default function (pi: ExtensionAPI) {
                 delivery: 'rejected',
                 message: 'Исполнитель не подтверждён.',
               });
-            if(f.type==='managed.archived'){
-              if(managed && f.session===session && ctx.isIdle() && !ctx.hasPendingMessages() && !questions.size && !approval && !pending.size)ctx.shutdown();
+            if (f.type === 'background.get' || f.type === 'background.stop') {
+              const w = project,
+                scope = await w?.address(),
+                registry = terminals;
+              const available =
+                nativeShell && defaultShell(ctx) && !!(await factory?.abilities())?.background;
+              if (!scope || project !== w || !available)
+                return reply('background', {
+                  rid: f.rid,
+                  tasks: [],
+                  error: 'Учёт терминалов недоступен: исходный обработчик команд pi не подтверждён.',
+                });
+              if (f.type === 'background.stop' && !(await registry.stop(scope, f.task_id)))
+                return reply('background', {
+                  rid: f.rid,
+                  tasks: registry.list(scope),
+                  error: 'Эта операция не подтвердила остановку терминала.',
+                });
+              if (project !== w || registry !== terminals) return;
+              return reply('background', {
+                rid: f.rid,
+                tasks: registry.list(scope),
+                ...(registry.untracked && {error: 'Некоторые терминалы не отслеживаются.'}),
+              });
+            }
+            if (f.type === 'managed.archived') {
+              if (
+                managedProof &&
+                !terminals.running &&
+                f.session === session &&
+                ctx.isIdle() &&
+                !ctx.hasPendingMessages() &&
+                !questions.size &&
+                !approval &&
+                !pending.size
+              )
+                ctx.shutdown();
               return;
             }
-            if (['managed.prepare','managed.release','managed.abort'].includes(f.type)) {
-              const local=factory;
-              if(!local || !project?.online || f.session!==session || !uuid.test(f.child) || !uuid.test(f.rid))throw Error('Нет локального запуска.');
-              if(f.type==='managed.prepare')return reply('managed.result',{rid:f.rid,child:f.child,proof:await local.prepare(f)});
-              if(f.type==='managed.release')await local.release(f);
-              if(f.type==='managed.abort' && local.pending?.rid===f.rid && local.pending.session===f.child)local.stop();
-              return reply('managed.result',{rid:f.rid,child:f.child});
+            if (['managed.prepare', 'managed.release', 'managed.abort'].includes(f.type)) {
+              const local = factory;
+              if (
+                !local ||
+                !project?.online ||
+                f.session !== session ||
+                !uuid.test(f.child) ||
+                !uuid.test(f.rid)
+              )
+                throw Error('Нет локального запуска.');
+              if (f.type === 'managed.prepare')
+                return reply('managed.result', {rid: f.rid, child: f.child, proof: await local.prepare(f)});
+              if (f.type === 'managed.release') await local.release(f);
+              if (
+                f.type === 'managed.abort' &&
+                local.pending?.rid === f.rid &&
+                local.pending.session === f.child
+              )
+                local.stop();
+              return reply('managed.result', {rid: f.rid, child: f.child});
             }
             if (f.type === 'session.close') {
-              if (!project?.online || f.session !== session || !ctx.isIdle() || ctx.hasPendingMessages() || runId || approval || questions.size || pending.size || publications.size || changingModel || compacting)
-                return reply('error',{session:f.session,rid:f.rid,operation:f.type,code:'busy',delivery:'rejected',message:'Разговор работает или ждёт подтверждения.'});
-              const resumeProfile=await factory?.resumeProfile(managed?.feed ?? '');
-              if(f.session!==session || !ctx.isIdle() || ctx.hasPendingMessages() || runId || approval || questions.size || pending.size || publications.size || changingModel || compacting)throw Error('Разговор изменился.');
-              return reply('archive.ready',{rid:f.rid,resumeProfile});
+              if (
+                !project?.online ||
+                terminals.running ||
+                f.session !== session ||
+                !ctx.isIdle() ||
+                ctx.hasPendingMessages() ||
+                runId ||
+                approval ||
+                questions.size ||
+                pending.size ||
+                publications.size ||
+                changingModel ||
+                compacting
+              )
+                return reply('error', {
+                  session: f.session,
+                  rid: f.rid,
+                  operation: f.type,
+                  code: 'busy',
+                  delivery: 'rejected',
+                  message: 'Разговор работает или ждёт подтверждения.',
+                });
+              const resumeProfile = await factory?.resumeProfile(managed?.feed ?? '');
+              if (
+                terminals.running ||
+                f.session !== session ||
+                !ctx.isIdle() ||
+                ctx.hasPendingMessages() ||
+                runId ||
+                approval ||
+                questions.size ||
+                pending.size ||
+                publications.size ||
+                changingModel ||
+                compacting
+              )
+                throw Error('Разговор изменился.');
+              return reply('archive.ready', {rid: f.rid, resumeProfile});
             }
             if (f.type === 'session.rename') {
-              if (!project?.online || f.session !== session || !renameNative(pi, ctx.sessionManager, f.session, f.title))
-                return reply('error', {session:f.session, rid:f.rid, operation:f.type, code:'name_unconfirmed', message:'Имя не подтверждено в файле pi. Проверьте, что разговор сохранён.'});
-              return reply('session.renamed', {session, rid:f.rid, title:pi.getSessionName()});
+              if (
+                !project?.online ||
+                f.session !== session ||
+                !renameNative(pi, ctx.sessionManager, f.session, f.title)
+              )
+                return reply('error', {
+                  session: f.session,
+                  rid: f.rid,
+                  operation: f.type,
+                  code: 'name_unconfirmed',
+                  message: 'Имя не подтверждено в файле pi. Проверьте, что разговор сохранён.',
+                });
+              return reply('session.renamed', {session, rid: f.rid, title: pi.getSessionName()});
             }
             const open = approval;
             if (
               f.type === 'answer' &&
+              f.verdict !== 'choice' &&
               (!open ||
                 open.card.question_id !== f.question_id ||
                 !open.executor ||
@@ -945,88 +1103,169 @@ export default function (pi: ExtensionAPI) {
   }
   pi.on('session_start', async (_, c) => {
     ctx = c;
+    terminals = new TerminalTasks();
+    nativeShell = process.argv.includes('--no-extensions') && defaultShell(c);
     session = c.sessionManager.getSessionId();
     restore();
     updater.restore(c);
     if (!c.hasUI) return;
     file = await bindingFile(getAgentDir(), c.cwd, session);
-    managed=undefined;managedProof=undefined;
-    const nonce=process.env.BAX_PI_MANAGED_NONCE;delete process.env.BAX_PI_MANAGED_NONCE;
+    managed = undefined;
+    managedProof = undefined;
+    const nonce = process.env.BAX_PI_MANAGED_NONCE;
+    delete process.env.BAX_PI_MANAGED_NONCE;
     try {
-      const boot=await ticket(getAgentDir(),c.cwd,session,nonce);
-      if(boot){
-        const p=await windowProfile(pi,c,entryPath(),getAgentDir(),boot.data.gates,boot.config);
-        const prior=await binding(file);
-        if((prior && (!boot.resumed || prior.mode!=='project' || prior.secret!==boot.config.secret)) || (boot.resumed && c.sessionManager.getSessionFile()!==boot.data.path) || boot.data.profile!==fingerprint(boot.config,p) || boot.data.executor!==p.executor)throw Error();
-        managed=boot.data;managedProof=nonce?createHash('sha256').update(nonce).digest('hex'):undefined;gates=boot.data.gates;
-        connect(boot.config);return;
+      const boot = await ticket(getAgentDir(), c.cwd, session, nonce);
+      if (boot) {
+        const p = await windowProfile(pi, c, entryPath(), getAgentDir(), boot.data.gates, boot.config);
+        const prior = await binding(file);
+        if (
+          (prior && (!boot.resumed || prior.mode !== 'project' || prior.secret !== boot.config.secret)) ||
+          (boot.resumed && c.sessionManager.getSessionFile() !== boot.data.path) ||
+          boot.data.profile !== fingerprint(boot.config, p) ||
+          boot.data.executor !== p.executor
+        )
+          throw Error();
+        managed = boot.data;
+        managedProof = nonce ? createHash('sha256').update(nonce).digest('hex') : undefined;
+        gates = boot.data.gates;
+        connect(boot.config);
+        return;
       }
-      if(nonce)throw Error();
-    } catch { c.ui.notify('Параметры управляемого окна изменились. Бакс не подключён.','error');if(nonce)c.shutdown();return; }
+      if (nonce) throw Error();
+    } catch {
+      c.ui.notify('Параметры управляемого окна изменились. Бакс не подключён.', 'error');
+      if (nonce) c.shutdown();
+      return;
+    }
     const v = await binding(file);
     if (v) connect(v);
   });
   pi.on('session_shutdown', stop);
+  pi.on('user_bash', async (e, c) => {
+    const w = project,
+      registry = terminals;
+    if (!w || !nativeShell || e.cwd !== ctx.cwd || !defaultShell(c)) return;
+    // Never intercept another extension's execution backend (SSH, sandbox, etc.).
+    // The local profile requires native pi with discovery off and only this entry.
+    if (!(await factory?.abilities())?.background) return;
+    const scope = await w.address();
+    if (
+      !scope ||
+      project !== w ||
+      registry !== terminals ||
+      c.sessionManager.getSessionId() !== scope.session
+    )
+      return;
+    return {operations: registry.operations(scope, createLocalBashOperations())};
+  });
   pi.on('session_tree', () => {
     invalidateBranch();
     approval?.finish(false);
     restore();
-    if(managed?.gates)gates=true;
+    if (managed?.gates) gates = true;
     cursor = branch().length;
     project?.moved();
     if (link?.send) selection();
   });
   pi.on('before_agent_start', (e) => {
     instructionSources(e.systemPromptOptions);
-    if(managed?.feed)return {systemPrompt:e.systemPrompt+'\n\n'+managed.feed};
+    if (managed?.feed) return {systemPrompt: e.systemPrompt + '\n\n' + managed.feed};
   });
-  pi.registerCommand('bax-window-launch',{
-    description:'Разрешить (on) или запретить (off) новые независимые окна этого проекта с телефона',
-    async handler(args,c){
-      const f=factory,p=project,mode=args.trim();
-      if(!f || !p || managed || !c.hasUI || !['on','off'].includes(mode))return c.ui.notify('В исходном проектном окне используйте /bax-window-launch on или off.','warning');
-      if(mode==='on' && (!(await p.executor()) || !(await c.ui.confirm('Разрешить новые процессы pi для проекта?', 'Бакс сможет создавать самостоятельные разговоры в этой папке с проверенными настройками этого окна. Выключить: /bax-window-launch off.'))))return;
-      if(f!==factory || p!==project)return;
-      try{await f.grant(mode==='on');p.changed();c.ui.notify(mode==='on'?'Создание окон разрешено для проверенной конфигурации.':'Новые запуски запрещены.','info');}
-      catch{c.ui.notify('Нельзя подтвердить идентичную конфигурацию запуска. Разрешение не выдано.','warning');}
-    }
+  pi.registerCommand('bax-window-launch', {
+    description: 'Разрешить (on) или запретить (off) новые независимые окна этого проекта с телефона',
+    async handler(args, c) {
+      const f = factory,
+        p = project,
+        mode = args.trim();
+      if (!f || !p || managed || !c.hasUI || !['on', 'off'].includes(mode))
+        return c.ui.notify('В исходном проектном окне используйте /bax-window-launch on или off.', 'warning');
+      if (
+        mode === 'on' &&
+        (!(await p.executor()) ||
+          !(await c.ui.confirm(
+            'Разрешить новые процессы pi для проекта?',
+            'Бакс сможет создавать самостоятельные разговоры в этой папке с проверенными настройками этого окна. Выключить: /bax-window-launch off.'
+          )))
+      )
+        return;
+      if (f !== factory || p !== project) return;
+      try {
+        await f.grant(mode === 'on');
+        p.changed();
+        c.ui.notify(
+          mode === 'on'
+            ? 'Создание окон разрешено для проверенной конфигурации.'
+            : 'Новые запуски запрещены.',
+          'info'
+        );
+      } catch {
+        c.ui.notify('Нельзя подтвердить идентичную конфигурацию запуска. Разрешение не выдано.', 'warning');
+      }
+    },
   });
   let pairingInput = false;
   pi.on('input', async (event, c) => {
     const cfg = registrationPaste(event.text);
-    if (cfg === undefined) return {action:'continue'};
-    const handled = {action:'handled'} as const;
+    if (cfg === undefined) return {action: 'continue'};
+    const handled = {action: 'handled'} as const;
     // Never use a model- or extension-injected prompt as authority to attach a window.
-    if (!c.hasUI || !['interactive','rpc'].includes(event.source)) return handled;
+    if (!c.hasUI || !['interactive', 'rpc'].includes(event.source)) return handled;
     if (!cfg || event.images?.length) {
-      c.ui.notify('Регистрация не передана модели. Вставьте только строку регистрации и адрес релея.', 'warning');
+      c.ui.notify(
+        'Регистрация не передана модели. Вставьте только строку регистрации и адрес релея.',
+        'warning'
+      );
       return handled;
     }
-    const owner = ctx, thread = session, target = file;
-    const idle = () => owner === ctx && thread === session && target === file && c.sessionManager.getSessionId() === thread &&
-      c.isIdle() && !c.hasPendingMessages() && !runId && !approval && !questions.size && !compacting && !changingModel;
+    const owner = ctx,
+      thread = session,
+      target = file;
+    const idle = () =>
+      owner === ctx &&
+      thread === session &&
+      target === file &&
+      c.sessionManager.getSessionId() === thread &&
+      c.isIdle() &&
+      !c.hasPendingMessages() &&
+      !runId &&
+      !approval &&
+      !questions.size &&
+      !compacting &&
+      !changingModel;
     if (pairingInput || !target || !idle()) {
       c.ui.notify('Регистрация не передана модели. Дождитесь свободного разговора.', 'warning');
       return handled;
     }
     pairingInput = true;
     try {
-      if (identity || await binding(target)) {
+      if (identity || (await binding(target))) {
         c.ui.notify('У разговора уже есть привязка. Она не изменена. Состояние: /bax-status.', 'info');
-      } else if (idle() && await c.ui.confirm('Подключить Бакс?', `Владелец агента ${cfg.agent} получит историю этой ветки и сможет ставить задачи с правами pi. Релей: ${new URL(cfg.url).origin}`)) {
+      } else if (
+        idle() &&
+        (await c.ui.confirm(
+          'Подключить Бакс?',
+          `Владелец агента ${cfg.agent} получит историю этой ветки и сможет ставить задачи с правами pi. Релей: ${new URL(cfg.url).origin}`
+        ))
+      ) {
         if (idle() && !identity && !(await binding(target)) && idle()) {
-          const installed = await save(getAgentDir(),target,cfg,()=>idle() && !identity);
+          const installed = await save(getAgentDir(), target, cfg, () => idle() && !identity);
           if (idle() && !identity) connect(installed);
         }
       }
-    } catch { c.ui.notify('Не удалось подтвердить подключение. Проверьте /bax-status.', 'error'); }
-    finally { pairingInput = false; }
+    } catch {
+      c.ui.notify('Не удалось подтвердить подключение. Проверьте /bax-status.', 'error');
+    } finally {
+      pairingInput = false;
+    }
     return handled;
   });
   pi.registerCommand('bax-connect', {
     description: 'Подключить разговор к Баксу (history — просмотр, project — адресная очередь)',
     async handler(args, c) {
       if (!c.hasUI || !file) return;
+      if (managed)
+        return c.ui.notify('Это управляемое окно. Сначала используйте /bax-disconnect.', 'warning');
       const mode = args.trim();
       if ((mode === 'history' || mode === 'project') && typeof process.getuid !== 'function')
         return c.ui.notify('Просмотр нескольких окон требует системы с Unix-сокетами.', 'warning');
@@ -1102,6 +1341,7 @@ export default function (pi: ExtensionAPI) {
     async handler(_, c) {
       if (!c.hasUI || !file) return;
       instructionSources(c.getSystemPromptOptions());
+      if (managed) return c.ui.notify('Управляемое окно уже привязано к исходному проекту.', 'info');
       const bindings = await projectBindings(file);
       if (!bindings.length) {
         c.ui.notify('В этой папке пока нет регистрации. Используйте /bax-connect.', 'warning');
@@ -1128,14 +1368,22 @@ export default function (pi: ExtensionAPI) {
     description: 'Забыть привязку этого разговора',
     async handler(_, c) {
       if (!file) return;
-      const binding = project ? file + '.project' : reader ? file + '.history' : file;
+      const target = project ? file + '.project' : reader ? file + '.history' : file;
+      const files = managed
+        ? [target, ...['.managed', '.activated', '.claimed', '.resume', '.resuming'].map((s) => file + s)]
+        : [target];
+      const spawned = !!managedProof;
+      managed = undefined;
+      managedProof = undefined;
       stop();
-      try {
-        await unlink(binding);
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
-      }
+      for (const path of files)
+        try {
+          await unlink(path);
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+        }
       c.ui.setStatus('bax', undefined);
+      if (spawned) c.shutdown();
     },
   });
   pi.registerCommand('bax-answer', {
@@ -1250,7 +1498,7 @@ export default function (pi: ExtensionAPI) {
             !(
               m.role === 'custom' &&
               m.customType === task &&
-              withheld.has((m.details as any)?.coordinator_receipt)
+              withheld.has((m.details as any)?.coordinator_receipt ?? (m.details as any)?.choice_receipt)
             )
         ),
       };
@@ -1274,7 +1522,7 @@ export default function (pi: ExtensionAPI) {
       };
     if (m.role !== 'custom' || m.customType !== task) return;
     const details = m.details as {rid?: string; answer?: string; voice_client?: string; traceparent?: string};
-    if (project && (m.details as any)?.coordinator_receipt) {
+    if (project && ((m.details as any)?.coordinator_receipt || (m.details as any)?.choice_receipt)) {
       guardedWindow = project;
       project.offered(details);
     }
@@ -1354,6 +1602,24 @@ export default function (pi: ExtensionAPI) {
         corrections.delete(m.rid);
         discard(m);
         continue;
+      }
+      if (m.choiceGuard) {
+        const window = project,
+          route = await window?.address();
+        if (
+          !route ||
+          window !== project ||
+          m.run !== runId ||
+          ctx.signal?.aborted ||
+          route.branch !== m.choiceGuard.coordinator_branch ||
+          route.executor !== m.choiceGuard.coordinator_executor
+        ) {
+          corrections.delete(m.rid);
+          discard(m);
+          continue;
+        }
+        guardedWindow = window;
+        window!.offered(m.choiceGuard);
       }
       m.proposed = true;
       drafts.push({
@@ -1459,7 +1725,16 @@ export default function (pi: ExtensionAPI) {
         throw Error('Нужен вопрос или группа вопросов.');
       const rows = p.questions ?? [{text: p.text!, options: p.options ?? []}],
         group = rows.length > 1 ? randomUUID() : undefined;
-      if (!link?.send || questions.size + rows.length > 16)
+      const window = project,
+        origin = identity,
+        turn = runId,
+        address = await window?.address();
+      if (
+        (!link?.send && (!address || project !== window)) ||
+        identity !== origin ||
+        runId !== turn ||
+        questions.size + rows.length > 16
+      )
         throw Error('Нет связи или очередь вопросов заполнена.');
       const cards = rows.map(({text, options}, index) => ({
         text,
@@ -1468,6 +1743,7 @@ export default function (pi: ExtensionAPI) {
         kind: 'choice',
         tool: 'bax_ask',
         run: runId,
+        ...(address && {address}),
         allow_custom_answer: true,
         ...(group && {group_id: group, index}),
       }));
