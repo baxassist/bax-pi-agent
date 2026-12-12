@@ -1,9 +1,10 @@
 // Local coordinator only. The caller derives the directory from the trusted project + registration,
 // and the address from the registered worker, never from a model path or a text supplied by relay.
-import {createHash} from 'node:crypto';
+import {createHash, randomUUID} from 'node:crypto';
 import {chmodSync, lstatSync, mkdirSync} from 'node:fs';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
+import {queuePayload, payloadDigest, dispatchProof} from './queue-payload.js';
 
 const hash = (value) => createHash('sha256').update(value).digest('hex');
 const maxBytes = 24 * 1024 * 1024;
@@ -44,7 +45,8 @@ export class CoordinatorQueue {
           seq INTEGER PRIMARY KEY, client TEXT UNIQUE NOT NULL, route TEXT NOT NULL, digest TEXT NOT NULL,
           state TEXT NOT NULL CHECK(state IN ('queued','uncertain','accepted','rejected')),
           payload BLOB, CHECK((payload IS NOT NULL) = (state='queued'))
-        ); CREATE INDEX IF NOT EXISTS waiting ON delivery(route, seq) WHERE state='queued';
+        ); CREATE TABLE IF NOT EXISTS dispatch (seq INTEGER PRIMARY KEY, verifier TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS waiting ON delivery(route, seq) WHERE state='queued';
         CREATE INDEX IF NOT EXISTS outstanding ON delivery(route) WHERE state='uncertain';`);
     } catch (e) {
       this.#db.close();
@@ -73,14 +75,13 @@ export class CoordinatorQueue {
     )
       throw Error('Invalid queue payload');
     const route = routeKey(address);
-    const files = attachments.map(({name = null, mime, data}) => {
+    for (const {name = null, mime, data} of attachments) {
       if ((name !== null && !token(name)) || !token(mime) || typeof data !== 'string')
         throw Error('Invalid queued attachment');
-      return {name, mime, data};
-    });
-    const payload = Buffer.from(JSON.stringify({text, attachments: files, voiceJob}));
+    }
+    const payload = queuePayload(text, attachments, voiceJob);
     if (payload.length > maxBytes) throw Error('Queue payload too large');
-    const digest = hash(payload);
+    const digest = payloadDigest(payload);
     return this.#transaction((db) => {
       const old = db.prepare('SELECT digest,route,state FROM delivery WHERE client=?').get(client);
       if (old) {
@@ -125,7 +126,10 @@ export class CoordinatorQueue {
       if (!row) return null;
       const payload = JSON.parse(Buffer.from(row.payload).toString('utf8'));
       db.prepare("UPDATE delivery SET state='uncertain',payload=NULL WHERE seq=?").run(row.seq);
-      return {client: row.client, digest: row.digest, ...payload};
+      const dispatch = randomUUID();
+      const proof = dispatchProof({address, client: row.client, digest: row.digest, dispatch});
+      db.prepare('INSERT INTO dispatch(seq,verifier) VALUES(?,?)').run(row.seq, payloadDigest(proof));
+      return {client: row.client, digest: row.digest, dispatch, ...payload};
     });
   }
   unconfirmed({session, branch, executor}, after = 0) {
@@ -133,23 +137,25 @@ export class CoordinatorQueue {
     // Never return text/attachments. Only a native receipt with this digest can settle it.
     return this.#db
       .prepare(
-        `SELECT seq,client,digest,route FROM delivery WHERE state='uncertain' AND seq>?
+        `SELECT seq,client,digest,route,verifier FROM delivery LEFT JOIN dispatch USING(seq)
+      WHERE state='uncertain' AND seq>?
       AND json_extract(route,'$[0]')=? AND json_extract(route,'$[1]')=? AND json_extract(route,'$[2]')=?
       ORDER BY seq LIMIT 32`
       )
       .all(after, session, branch, executor)
-      .map(({seq, client, digest, route}) => {
+      .map(({seq, client, digest, route, verifier}) => {
         const [, , , kind, turn] = JSON.parse(route);
-        return {seq, client, digest, address: {session, branch, executor, kind, turn}};
+        return {seq, client, digest, verifier, address: {session, branch, executor, kind, turn}};
       });
   }
-  settle(address, client, digest, state) {
+  settle(address, client, digest, state, proof) {
     if (!['accepted', 'rejected'].includes(state)) throw Error('Invalid terminal receipt');
+    if (typeof proof !== 'string' || !/^[a-f0-9]{64}$/.test(proof)) return false; // Pre-upgrade uncertain rows have no native witness.
     const changed = this.#db
       .prepare(
-        "UPDATE delivery SET state=? WHERE route=? AND client=? AND digest=? AND state IN ('uncertain',?)"
+        "UPDATE delivery SET state=? WHERE route=? AND client=? AND digest=? AND state IN ('uncertain',?) AND EXISTS (SELECT 1 FROM dispatch WHERE seq=delivery.seq AND verifier=?)"
       )
-      .run(state, routeKey(address), client, digest, state);
+      .run(state, routeKey(address), client, digest, state, payloadDigest(proof));
     return changed.changes === 1;
   }
   // A confirmed branch/turn invalidation must never expose an old correction to another turn.

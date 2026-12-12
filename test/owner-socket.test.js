@@ -143,7 +143,13 @@ test('private socket owner: restart before pull, reconnect B then A, single HMAC
     assert.equal(intent.digest, receipt.digest);
     assert.equal(Object.hasOwn(intent, 'text'), false);
     assert.equal(Object.hasOwn(intent, 'attachments'), false);
-    assert.equal(await a3.ask('settle', {receipt: intent, outcome: 'accepted'}), true);
+    assert.equal(Object.hasOwn(intent, 'dispatch'), false);
+    assert.equal(await a3.ask('settle', {receipt: intent, outcome: 'accepted'}), false);
+    assert.equal(
+      await a3.ask('settle', {receipt: {...intent, proof: intent.verifier}, outcome: 'accepted'}),
+      false
+    );
+    assert.deepEqual(await a3.ask('unconfirmed', {}), [intent]);
     wire('session.select', {session: B, expected_session: A, rid: 'pickB'});
     await wait(() => frames.some((f) => f.type === 'session.changed' && f.rid === 'pickB'));
     a3.socket.end();

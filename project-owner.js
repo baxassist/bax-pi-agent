@@ -80,7 +80,7 @@ export class ProjectOwner {
     if (!lease.route) throw Error('Unverified worker');
     return this.#queue.unconfirmed(lease.route, after);
   }
-  settle(lease, {address, client, digest}, outcome) {
+  settle(lease, {address, client, digest, proof}, outcome) {
     this.#verify(lease);
     if (
       !lease.route ||
@@ -89,7 +89,7 @@ export class ProjectOwner {
       address.branch !== lease.route.branch
     )
       return false;
-    return this.#queue.settle(address, client, digest, outcome);
+    return this.#queue.settle(address, client, digest, outcome, proof);
   }
   close() {
     this.#workers.clear();

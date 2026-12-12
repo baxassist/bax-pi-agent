@@ -9,7 +9,17 @@ import manifest from './package.json';
 import {Relay} from './relay.js';
 import {bindingFile, load, parseRegistration, projectBindings, save, uuid} from './registration.js';
 import {Voice} from './voice.js';
-import {legacyCollisions, materialize, message, page, supports, task, taskContent} from './conversation.js';
+import {
+  deliveredText,
+  legacyCollisions,
+  materialize,
+  message,
+  nextPrefix,
+  page,
+  supports,
+  task,
+  taskContent,
+} from './conversation.js';
 import {files} from './project.js';
 import {PowerGuard} from './power.js';
 import {outputPictures} from './pictures.js';
@@ -268,7 +278,6 @@ export default function (pi: ExtensionAPI) {
   let cancel: {rid: string; run: string} | undefined;
   let runId = '',
     branchEpoch = 0;
-  const nextPrefix = /^\/bax-next(?:\s+|$)/;
   type Mail = {
     rid: string;
     content: any;
@@ -399,7 +408,7 @@ export default function (pi: ExtensionAPI) {
         const next = typeof f.text === 'string' && nextPrefix.test(f.text);
         let content;
         try {
-          content = taskContent(next ? {...f, text: f.text.replace(nextPrefix, '')} : f);
+          content = taskContent({...f, text: deliveredText(f.text)});
         } catch (e) {
           return reject(problem(e));
         }

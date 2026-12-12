@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {dispatchProof} from '../queue-payload.js';
 import assert from 'node:assert/strict';
 import {fork} from 'node:child_process';
 import {once} from 'node:events';
@@ -84,6 +85,7 @@ if (process.env.BAX_QUEUE_TEST_WORKER === '1' && process.send) {
     const claims = (await Promise.all([owner.call('take', next), other.call('take', next)])).filter(Boolean);
     assert.equal(claims.length, 1);
     const [mail] = claims;
+    const proof = dispatchProof({...mail, address: next});
     assert.equal(mail.text, task.text);
     assert.deepEqual(mail.attachments, task.attachments);
     await owner.kill();
@@ -91,17 +93,29 @@ if (process.env.BAX_QUEUE_TEST_WORKER === '1' && process.send) {
     owner = await start();
     assert.equal(await owner.call('take', next), null);
     assert.equal(await owner.call('enqueue', next, task), 'uncertain');
-    assert.equal(await owner.call('settle', next, task.client, 'wrong', 'accepted'), false);
-    assert.equal(await owner.call('settle', correction, task.client, mail.digest, 'accepted'), false);
-    assert.equal(await owner.call('settle', next, task.client, mail.digest, 'accepted'), true);
-    assert.equal(await owner.call('settle', next, task.client, mail.digest, 'rejected'), false);
+    assert.equal(await owner.call('settle', next, task.client, 'wrong', 'accepted', proof), false);
+    assert.equal(await owner.call('settle', correction, task.client, mail.digest, 'accepted', proof), false);
+    assert.equal(await owner.call('settle', next, task.client, mail.digest, 'accepted'), false);
+    assert.equal(await owner.call('settle', next, task.client, mail.digest, 'accepted', 'other'), false);
+    assert.equal(await owner.call('settle', next, task.client, mail.digest, 'accepted', proof), true);
+    assert.equal(await owner.call('settle', next, task.client, mail.digest, 'rejected', proof), false);
     assert.equal(await owner.call('enqueue', next, task), 'accepted');
     // The same remote command can return when the formerly idle worker is now busy.
     // The new local classification is not a change to the original request body.
     assert.equal(await owner.call('enqueue', correction, task), 'accepted');
     const second = await owner.call('take', next);
     assert.equal(second.client, 'second');
-    assert.equal(await owner.call('settle', next, 'second', second.digest, 'accepted'), true);
+    assert.equal(
+      await owner.call(
+        'settle',
+        next,
+        'second',
+        second.digest,
+        'accepted',
+        dispatchProof({...second, address: next})
+      ),
+      true
+    );
     const follow = {...task, client: 'correction-1'};
     assert.equal(await owner.call('enqueue', correction, follow), 'queued');
     assert.equal(await owner.call('take', {...correction, turn: 'run-B'}), null);

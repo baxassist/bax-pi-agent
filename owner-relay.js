@@ -9,6 +9,7 @@ export class OwnerRelay {
   #online = false;
   #selectionEpoch = 0;
   #historyOnly;
+  #nativeProject = false;
   constructor(owner, config, {mode, ...identity}) {
     this.#historyOnly = mode === 'history';
     this.#owner = owner;
@@ -27,13 +28,24 @@ export class OwnerRelay {
   }
   attach(session, worker) {
     const lease = this.#owner.attach(session);
+    if (worker.nativeNext) this.#nativeProject = true;
     this.#workers.set(session, {lease, worker});
     if (this.#online) {
       worker.status('ready');
       if (this.#owner.list().selected === session) this.#announce();
     }
     return {
-      report: (state) => this.#owner.report(lease, state),
+      report: (state) => {
+        const wasVerified = !!lease.route;
+        this.#owner.report(lease, state);
+        if (
+          this.#nativeProject &&
+          this.#online &&
+          wasVerified !== !!lease.route &&
+          this.#owner.list().selected === session
+        )
+          this.#announce();
+      },
       live: (type, fields) => {
         if (
           this.#workers.get(session)?.lease !== lease ||
@@ -92,6 +104,20 @@ export class OwnerRelay {
           ? 'Просмотр подключённых разговоров pi. Задачи выполняются в терминале.'
           : 'Выбранное окно pi закрыто. Выберите другой подключённый разговор.',
       });
+    if (this.#nativeProject) {
+      const verified = !!(row?.worker.nativeNext && row.lease.route);
+      this.#relay.send?.('caps', {
+        mode: 'project',
+        supports: ['sessions.list', 'session.select', 'history', ...(verified ? ['run'] : [])],
+        live_sessions_only: true,
+        readonly: !verified,
+        ...(!verified && {
+          readonly_reason: row
+            ? 'Исполнитель выбранного окна не подтверждён. Задачи не принимаются.'
+            : 'Выбранное окно pi закрыто. Выберите другой подключённый разговор.',
+        }),
+      });
+    }
     this.#relay.send?.('session.changed', {
       session: selected,
       rid,
@@ -99,7 +125,7 @@ export class OwnerRelay {
     });
     this.#relay.send?.('status', {
       session: selected,
-      state: row ? row.worker.state() : this.#historyOnly ? 'ready' : 'offline',
+      state: row ? row.worker.state() : this.#historyOnly || this.#nativeProject ? 'ready' : 'offline',
     });
   }
   async #onFrame(f, reply) {
@@ -141,12 +167,14 @@ export class OwnerRelay {
         return reject('stale_selection', 'Разговор изменился или недоступен.');
       this.#selectionEpoch++;
       this.#announce(f.rid);
-      if (this.#historyOnly) return this.#onFrame({type: 'history', session: f.session, rid: f.rid}, reply);
+      if (this.#historyOnly || this.#nativeProject)
+        return this.#onFrame({type: 'history', session: f.session, rid: f.rid}, reply);
       return;
     }
     const session = f.session || (f.type === 'subscribe' ? selected : null);
     if (!session || session !== selected)
       return reject('stale_selection', 'Команда относится к другому разговору.');
+    if (this.#nativeProject && f.type === 'subscribe') this.#announce();
     if (this.#historyOnly) {
       if (!['subscribe', 'history'].includes(f.type))
         return reject('read_only', 'Включён просмотр разговоров. Команда не выполнялась.');
@@ -163,6 +191,8 @@ export class OwnerRelay {
           'Эта версия координатора принимает только адресные текстовые задачи с вложениями.'
         );
       const intent = target.worker.prepare(f);
+      if (target.worker.nativeNext && intent?.kind === 'correction')
+        return reject('unsupported', 'Уточнение текущего хода пока недоступно через координатор.');
       if (!intent || intent.payload.client !== f.rid)
         return reject('validation_error', 'Не удалось проверить адрес задачи.');
       const state = this.#owner.enqueue(session, intent.kind, intent.payload);

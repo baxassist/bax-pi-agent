@@ -36,7 +36,9 @@ async function endpoint(directory, config) {
   return join(dir, "owner.sock");
 }
 function proof(secret, nonce, session, mode = "queue") {
-  return createHmac("sha256", secret).update(JSON.stringify(["bax.pi.worker.v2", mode, nonce, session])).digest("hex");
+  return createHmac("sha256", secret).update(
+    JSON.stringify([mode === "history" ? "bax.pi.worker.v2" : "bax.pi.worker.v3", mode, nonce, session])
+  ).digest("hex");
 }
 function jsonWire(socket, receive) {
   const limit2 = 16 * 1024 * 1024;
@@ -610,6 +612,8 @@ async function outputPictures(cwd, parts) {
 import { mkdir as mkdir3, mkdtemp, writeFile as writeFile2 } from "node:fs/promises";
 import { join as join4 } from "node:path";
 var task = "bax.pi.task";
+var nextPrefix = /^\/bax-next(?:\s+|$)/;
+var deliveredText = (text) => typeof text === "string" ? text.replace(nextPrefix, "") : text;
 var supports = [
   "subscribe",
   "history",
@@ -1343,7 +1347,6 @@ function extension_default(pi) {
   }
   let cancel;
   let runId = "", branchEpoch = 0;
-  const nextPrefix = /^\/bax-next(?:\s+|$)/;
   const intents = /* @__PURE__ */ new Map();
   const corrections = /* @__PURE__ */ new Map(), later = /* @__PURE__ */ new Map();
   function canHold(size) {
@@ -1450,7 +1453,7 @@ function extension_default(pi) {
         const next = typeof f.text === "string" && nextPrefix.test(f.text);
         let content;
         try {
-          content = taskContent(next ? { ...f, text: f.text.replace(nextPrefix, "") } : f);
+          content = taskContent({ ...f, text: deliveredText(f.text) });
         } catch (e) {
           return reject(problem(e));
         }

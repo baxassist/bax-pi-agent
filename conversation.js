@@ -4,6 +4,8 @@ import {mkdir, mkdtemp, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 
 export const task = 'bax.pi.task';
+export const nextPrefix = /^\/bax-next(?:\s+|$)/;
+export const deliveredText = (text) => (typeof text === 'string' ? text.replace(nextPrefix, '') : text);
 export const supports = [
   'subscribe',
   'history',

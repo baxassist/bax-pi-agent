@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {dispatchProof} from '../queue-payload.js';
 import assert from 'node:assert/strict';
 import {fork} from 'node:child_process';
 import {once} from 'node:events';
@@ -100,6 +101,7 @@ if (process.env.BAX_TEST_OWNER === '1' && process.send) {
     await owner.call('report', 'win5', trust);
     const mail = await owner.call('claim', 'win5', 'next');
     assert.equal(mail.text, payload.text);
+    mail.proof = dispatchProof(mail); // Controlled worker; the native test must read the persisted entry.
     await owner.call('report', 'win4', trust);
     assert.equal(await owner.call('settle', 'win4', mail, 'accepted'), false);
     assert.equal(await owner.call('settle', 'win5', mail, 'accepted'), true);

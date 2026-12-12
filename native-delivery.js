@@ -1,0 +1,147 @@
+// Worker-side adapter. The caller supplies the *local* lease and verified route; neither
+// a relay frame nor a model tool may supply them. No claim is made by reconciliation.
+import {constants} from 'node:fs';
+import {open} from 'node:fs/promises';
+import {createInterface} from 'node:readline';
+import {task, taskContent, deliveredText, materialize} from './conversation.js';
+import {uuid} from './registration.js';
+import {queuePayload, payloadDigest, dispatchProof} from './queue-payload.js';
+
+// Only this opaque value and the ordinary rid go into native message metadata. No route,
+// credential, attachment copy or extra message. Old rows/entries cannot prove receipt.
+function witness({client, digest, dispatch, address}) {
+  if (!uuid.test(client) || !uuid.test(dispatch) || !/^[a-f0-9]{64}$/.test(digest) || !address) return null;
+  const {session, branch, executor, kind, turn} = address;
+  if (
+    ![session, branch, executor].every((v) => typeof v === 'string' && v.length) ||
+    !(kind === 'next' ? turn === null : kind === 'correction' && typeof turn === 'string' && turn.length)
+  )
+    return null;
+  return dispatchProof({client, digest, dispatch, address});
+}
+
+// For an idle worker only. If the lease, branch or executor changed during a pull or file
+// materialization, leave the claim uncertain. Never offer the payload on another turn.
+export async function offerNativeNext(pi, worker, verifiedIdleRoute, uploadDirectory) {
+  const initial = verifiedIdleRoute();
+  if (
+    !initial ||
+    initial.turn !== null ||
+    ![initial.session, initial.branch, initial.executor].every((v) => typeof v === 'string' && v.length)
+  )
+    return false;
+  const mail = await worker.claim('next');
+  if (!mail) return false;
+  const key = witness(mail);
+  const matches = (route) =>
+    route &&
+    ['session', 'branch', 'executor'].every((k) => mail.address[k] === route[k]) &&
+    route.turn === null;
+  if (
+    !key ||
+    mail.voiceJob !== null ||
+    mail.address.kind !== 'next' ||
+    !matches(initial) ||
+    !matches(verifiedIdleRoute())
+  )
+    return false;
+  if (payloadDigest(queuePayload(mail.text, mail.attachments, mail.voiceJob)) !== mail.digest) return false;
+  const content = await materialize(
+    taskContent({
+      rid: mail.client,
+      text: deliveredText(mail.text),
+      attachments: mail.attachments,
+    }),
+    uploadDirectory
+  );
+  if (!matches(verifiedIdleRoute())) return false;
+  pi.sendMessage(
+    {customType: task, content, display: true, details: {rid: mail.client, coordinator_receipt: key}},
+    {triggerTurn: true, deliverAs: 'followUp'}
+  );
+  return true; // Offered, NOT a receipt. A new empty session may not even have a file yet.
+}
+
+function nativeMatch(entry, expected) {
+  if (entry.type !== 'custom_message' || entry.customType !== task) return false;
+  const key = entry.details?.coordinator_receipt;
+  if (typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key)) return false;
+  const intent = expected.get(payloadDigest(key));
+  return !!intent && entry.details.rid === intent.client;
+}
+
+// Match both the active native branch and the host's on-disk session. getBranch() alone
+// can see an unflushed first turn. Conversely a disk scan alone would include siblings.
+async function persisted(manager, expected) {
+  const found = new Map(),
+    file = manager.getSessionFile();
+  if (!file || !expected.size) return found;
+  const native = new Map(
+    manager
+      .getBranch()
+      .filter((e) => nativeMatch(e, expected))
+      .map((e) => [e.id, e.details.coordinator_receipt])
+  );
+  if (!native.size) return found;
+  let handle;
+  try {
+    handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    if (!(await handle.stat()).isFile()) return found;
+    const stream = handle.createReadStream({autoClose: false});
+    const lines = createInterface({input: stream, crlfDelay: Infinity});
+    try {
+      let header = true;
+      for await (const line of lines) {
+        if (header) {
+          const e = JSON.parse(line);
+          if (e.type !== 'session' || e.id !== manager.getSessionId()) return new Map();
+          header = false;
+        } else if (line.includes('coordinator_receipt')) {
+          const e = JSON.parse(line);
+          if (nativeMatch(e, expected) && native.get(e.id) === e.details.coordinator_receipt)
+            found.set(e.details.coordinator_receipt, e.id);
+        }
+      }
+    } finally {
+      lines.close();
+      stream.destroy();
+    }
+    return found;
+  } catch {
+    return new Map();
+  } finally {
+    await handle?.close();
+  }
+}
+
+// Re-read active branch after disk I/O. The coordinator independently rechecks the lease,
+// address, digest and original dispatch generation. Missing evidence is *not* rejection.
+export async function reconcileNative(manager, worker, isCurrent) {
+  let after = 0,
+    accepted = 0;
+  while (isCurrent()) {
+    const batch = await worker.unconfirmed(after);
+    if (!batch.length) break;
+    const expected = new Map();
+    for (const row of batch) {
+      if (typeof row.verifier === 'string' && row.address.session === manager.getSessionId())
+        expected.set(row.verifier, row);
+    }
+    const found = await persisted(manager, expected);
+    for (const [key, id] of found) {
+      if (!isCurrent()) return accepted;
+      if (
+        manager
+          .getBranch()
+          .some((e) => e.id === id && nativeMatch(e, expected) && e.details.coordinator_receipt === key) &&
+        (await worker.settle({...expected.get(payloadDigest(key)), proof: key}, 'accepted'))
+      )
+        accepted++;
+    }
+    const next = batch.at(-1).seq;
+    if (!Number.isSafeInteger(next) || next <= after) throw Error('Invalid reconciliation cursor');
+    after = next;
+    if (batch.length < 32) break;
+  }
+  return accepted;
+}

@@ -56,6 +56,7 @@ for (const projectLocal of [false, true])
         'owner-socket.js',
         'owner-relay.js',
         'coordinator-queue.js',
+        'queue-payload.js',
         'project-owner.js',
         'relay.js',
         'voice.js',

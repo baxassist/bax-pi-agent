@@ -24,7 +24,9 @@ export async function endpoint(directory, config) {
 }
 export function proof(secret, nonce, session, mode = 'queue') {
   return createHmac('sha256', secret)
-    .update(JSON.stringify(['bax.pi.worker.v2', mode, nonce, session]))
+    .update(
+      JSON.stringify([mode === 'history' ? 'bax.pi.worker.v2' : 'bax.pi.worker.v3', mode, nonce, session])
+    )
     .digest('hex');
 }
 export function jsonWire(socket, receive) {

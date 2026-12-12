@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {dispatchProof} from '../queue-payload.js';
 import assert from 'node:assert/strict';
 import {createHmac, randomUUID} from 'node:crypto';
 import {once} from 'node:events';
@@ -101,7 +102,7 @@ test('one HMAC relay for two workers: switch busy A to B, late frames do not lea
   a.report(trust);
   const ma = a.claim('next');
   assert.equal(ma.text, 'only A');
-  assert.equal(a.settle(ma, 'accepted'), true);
+  assert.equal(a.settle({...ma, proof: dispatchProof(ma)}, 'accepted'), true);
   assert.equal((await response('run.received', 'taskA')).session, 'A');
   a.detach();
   send('run', {session: 'B', rid: 'taskB', text: 'only B'});
@@ -110,7 +111,7 @@ test('one HMAC relay for two workers: switch busy A to B, late frames do not lea
   assert.equal(mb.text, 'only B');
   send('run', {session: 'B', rid: 'taskB', text: 'only B'});
   assert.equal((await response('error', 'taskB')).delivery, 'unknown');
-  assert.equal(b.settle(mb, 'accepted'), true);
+  assert.equal(b.settle({...mb, proof: dispatchProof(mb)}, 'accepted'), true);
   await response('run.received', 'taskB');
   send('run', {session: 'B', rid: 'taskB', text: 'only B'});
   await wait(() => frames.filter((f) => f.type === 'run.received' && f.rid === 'taskB').length === 2);

@@ -8,7 +8,7 @@ import {endpoint, proof, jsonWire} from './owner-wire.js';
 export {endpoint, proof, jsonWire};
 import {ProjectOwner} from './project-owner.js';
 import {OwnerRelay} from './owner-relay.js';
-import {taskContent} from './conversation.js';
+import {deliveredText, nextPrefix, taskContent} from './conversation.js';
 import {uuid} from './registration.js';
 
 // Called by the dedicated local process; do not bind until this process has won the OS lock.
@@ -55,17 +55,18 @@ export async function listenOwner(directory, config, identity, onIdle = () => {}
           throw Error();
         readState = workerState(msg.state);
         handle = bridge.attach(msg.session, {
+          nativeNext: identity.mode !== 'history' && msg.native_next === true,
           title: (typeof msg.title === 'string' && msg.title.trim().slice(0, 160)) || 'Разговор pi',
           state: () => (identity.mode === 'history' ? readState : turn ? 'busy' : 'ready'),
           status: (s) => send({event: 'status', state: s}),
           prepare: (f) => {
             try {
-              taskContent(f);
+              taskContent({...f, text: deliveredText(f.text)});
             } catch {
               return null;
             }
             return {
-              kind: turn && !/^\/bax-next(?:\s+|$)/.test(f.text) ? 'correction' : 'next',
+              kind: turn && !nextPrefix.test(f.text) ? 'correction' : 'next',
               payload: {client: f.rid, text: f.text, attachments: f.attachments},
             };
           },
@@ -144,7 +145,7 @@ export async function listenOwner(directory, config, identity, onIdle = () => {}
     send({
       event: 'challenge',
       nonce,
-      protocol: 2,
+      protocol: identity.mode === 'history' ? 2 : 3,
       version: identity.agent_version,
       mode: identity.mode ?? 'queue',
     });
