@@ -306,14 +306,18 @@ test(
     nextTool = {name: 'bax_ask', arguments: JSON.stringify({text: 'Когда?', options: ['Сейчас', 'Завтра']})};
     send('run', {session, rid: randomUUID(), text: 'Спроси'});
     const q = await wait((f) => f.type === 'question' && f.kind === 'choice');
-    send('answer', {
+    // Released iOS sends the saved decision with a question_id, but without a rid.
+    const mobileChoice = {
       session,
-      rid: randomUUID(),
       question_id: q.question_id,
       verdict: 'choice',
       option: 'Завтра',
-    });
-    await wait((f) => f.type === 'question.resolved' && f.question_id === q.question_id);
+    };
+    send('answer', mobileChoice);
+    const receipt = await wait((f) => f.question_id === q.question_id && ['error', 'question.resolved'].includes(f.type));
+    assert.equal(receipt.type, 'question.resolved', 'a mobile choice without rid must be accepted');
+    send('answer', mobileChoice);
+    await wait((f) => f.type === 'error' && f.question_id === q.question_id && f.delivery === 'rejected');
     await wait((f) => f.type === 'message' && f.text === 'Когда?\nОтвет: Завтра');
     rpc({type: 'prompt', id: 'gate', message: '/bax-approvals'});
     for (let i = 0; i < 100 && !commands.some((c) => c.id === 'gate'); i++) await delay(20);

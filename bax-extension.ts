@@ -3,7 +3,7 @@
 // extension.ts
 import { createHash as Jn, randomUUID as V } from "node:crypto";
 import { unlink as Un } from "node:fs/promises";
-import { dirname as _i, join as Bn } from "node:path";
+import { dirname as xi, join as Bn } from "node:path";
 
 // project-commands.js
 var Tt = [
@@ -96,31 +96,31 @@ function Ie(n, e) {
 async function Lt(n, e, { session: i, version: r }, s, d, a = {}) {
   let f = await Ne(n, e);
   return new Promise((u, l) => {
-    let h = Ii(f), g = /* @__PURE__ */ new Map(), y = !1, k = "rejected", E, w, N = !1, L = new Promise((_) => {
-      w = _;
+    let h = Ii(f), g = /* @__PURE__ */ new Map(), y = !1, k = "rejected", E, w, N = !1, L = new Promise((x) => {
+      w = x;
     }), C = () => h.destroy();
-    a.signal?.addEventListener("abort", C, { once: !0 }), a.signal?.aborted && C(), h.on("error", (_) => {
-      ["ENOENT", "ECONNREFUSED"].includes(_.code) && (k = "missing");
+    a.signal?.addEventListener("abort", C, { once: !0 }), a.signal?.aborted && C(), h.on("error", (x) => {
+      ["ENOENT", "ECONNREFUSED"].includes(x.code) && (k = "missing");
     });
     let S = setTimeout(() => h.destroy(), 5e3);
-    function J(_, v) {
+    function J(x, v) {
       if (!y || h.destroyed || g.size >= 32)
         return Promise.reject(Error("Worker unavailable"));
       let I = Ct();
       return new Promise((X, $) => {
         let G = setTimeout(() => h.destroy(), 15e3);
-        g.set(I, { ok: X, fail: $, deadline: G }), U({ id: I, op: _, ...v }) || h.destroy();
+        g.set(I, { ok: X, fail: $, deadline: G }), U({ id: I, op: x, ...v }) || h.destroy();
       });
     }
     h.once("close", () => {
       y = !1, clearTimeout(S), a.signal?.removeEventListener("abort", C), w(), l(Object.assign(Error("Owner unavailable or incompatible"), { code: k }));
-      for (let { fail: _, deadline: v } of g.values())
-        clearTimeout(v), _(Error("Worker disconnected"));
+      for (let { fail: x, deadline: v } of g.values())
+        clearTimeout(v), x(Error("Worker disconnected"));
       g.clear();
     });
-    let U = Ie(h, (_) => {
-      if (_.event === "challenge" && !N) {
-        if (_.mode !== "queue" || _.protocol !== 3 || _.version !== r)
+    let U = Ie(h, (x) => {
+      if (x.event === "challenge" && !N) {
+        if (x.mode !== "queue" || x.protocol !== 3 || x.version !== r)
           throw k = "incompatible", Error();
         N = !0, U({
           op: "attach",
@@ -129,9 +129,9 @@ async function Lt(n, e, { session: i, version: r }, s, d, a = {}) {
           title: a.title?.() || `Разговор ${i.slice(0, 8)}`,
           native_next: !0,
           native_turns: a.fullWindow === !0,
-          proof: qe(e.secret, _.nonce, i, "queue")
+          proof: qe(e.secret, x.nonce, i, "queue")
         });
-      } else if (_.event === "attached" && N && !y && _.session === i)
+      } else if (x.event === "attached" && N && !y && x.session === i)
         y = !0, clearTimeout(S), u({
           isCurrent: () => y && !h.destroyed,
           closed: L,
@@ -143,17 +143,17 @@ async function Lt(n, e, { session: i, version: r }, s, d, a = {}) {
           unconfirmed: (v) => J("unconfirmed", { after: v }),
           settle: (v, I) => J("settle", { receipt: v, outcome: I })
         }), E && a.status?.(E);
-      else if (_.event === "status")
-        y ? a.status?.(_.state) : E = _.state;
-      else if (y && _.event === "frame") {
-        let v = _.frame;
+      else if (x.event === "status")
+        y ? a.status?.(x.state) : E = x.state;
+      else if (y && x.event === "frame") {
+        let v = x.frame;
         if (d && v.session === i && ["subscribe", "history"].includes(v.type)) {
           for (let I of d(v))
-            if (!U({ op: "reply", request: _.id, type: "message", fields: { ...I, history_rid: v.rid } }))
+            if (!U({ op: "reply", request: x.id, type: "message", fields: { ...I, history_rid: v.rid } }))
               return;
           U({
             op: "reply",
-            request: _.id,
+            request: x.id,
             last: !0,
             type: "history.done",
             fields: { history_rid: v.rid }
@@ -161,10 +161,10 @@ async function Lt(n, e, { session: i, version: r }, s, d, a = {}) {
           return;
         }
         if (a.control && v.session === i && (v.type === "voice.status" || Tt.includes(v.type))) {
-          let I = !1, X = ($, G) => (I = !0, U({ op: "reply", request: _.id, last: !0, type: $, fields: G }));
+          let I = !1, X = ($, G) => (I = !0, U({ op: "reply", request: x.id, last: !0, type: $, fields: G }));
           Promise.resolve(a.control(v, X)).then(
             () => {
-              I || U({ op: "reply", request: _.id, last: !0, complete: !0 });
+              I || U({ op: "reply", request: x.id, last: !0, complete: !0 });
             },
             () => X("error", {
               rid: v.rid,
@@ -177,21 +177,21 @@ async function Lt(n, e, { session: i, version: r }, s, d, a = {}) {
         }
         U({
           op: "reply",
-          request: _.id,
+          request: x.id,
           last: !0,
           type: "error",
           fields: {
-            rid: _.frame?.rid,
-            operation: _.frame?.type,
+            rid: x.frame?.rid,
+            operation: x.frame?.type,
             code: "unsupported",
             delivery: "rejected",
             message: "Эта команда недоступна исполнителю."
           }
         });
-      } else if (y && _.event === "wake") s?.();
-      else if (_.id && g.has(_.id)) {
-        let v = g.get(_.id);
-        g.delete(_.id), clearTimeout(v.deadline), v.ok(_.result);
+      } else if (y && x.event === "wake") s?.();
+      else if (x.id && g.has(x.id)) {
+        let v = g.get(x.id);
+        g.delete(x.id), clearTimeout(v.deadline), v.ok(x.result);
       }
     });
   });
@@ -1076,7 +1076,7 @@ var Ue = class {
 };
 
 // extension.ts
-import { getAgentDir as _e } from "@earendil-works/pi-coding-agent";
+import { getAgentDir as xe } from "@earendil-works/pi-coding-agent";
 import { getSupportedThinkingLevels as Ge } from "@earendil-works/pi-ai/models";
 import { Type as R } from "typebox";
 
@@ -1192,7 +1192,7 @@ var bn = /* @__PURE__ */ new Set([
 };
 
 // voice.js
-import { randomUUID as xn } from "node:crypto";
+import { randomUUID as _n } from "node:crypto";
 var gi = "bax.pi.voice", Fe = class {
   constructor(e, i) {
     this.append = e, this.send = i, this.jobs = /* @__PURE__ */ new Map();
@@ -1218,7 +1218,7 @@ var gi = "bax.pi.voice", Fe = class {
     i?.status === "queued" && this.record({ ...i, status: "failed" });
   }
   /** @param {string} client_id @param {string} [turn_id] */
-  start(e, i = xn()) {
+  start(e, i = _n()) {
     let r = this.jobs.get(e);
     if (r?.status !== "queued") return;
     let s = { ...r, status: "inProgress", turn_id: i };
@@ -1243,7 +1243,7 @@ var gi = "bax.pi.voice", Fe = class {
 };
 
 // power.js
-import { spawn as _n } from "node:child_process";
+import { spawn as xn } from "node:child_process";
 var He = class {
   constructor(e = process.platform, i = () => {
   }) {
@@ -1261,7 +1261,7 @@ var He = class {
       if (this.closed && e) return { ...this.status(), error: "Привязка разговора закрыта." };
       if (this.error = "", e) {
         if (!this.child) {
-          let r = _n("/usr/bin/caffeinate", ["-i", "-w", String(process.pid)], { stdio: "ignore" });
+          let r = xn("/usr/bin/caffeinate", ["-i", "-w", String(process.pid)], { stdio: "ignore" });
           this.child = r, this.exited = new Promise(
             (s) => r.once("close", () => {
               this.child === r && (this.child = void 0, this.error = "Защита от автосна завершилась.", this.closed || this.changed()), s();
@@ -1334,7 +1334,7 @@ var be = class {
 
 // updates.ts
 import { execFile as kn, spawn as Sn } from "node:child_process";
-import { mkdir as En, mkdtemp as On, open as yi, readFile as wi, realpath as xe, rm as jn, rmdir as bi, unlink as We, writeFile as xt } from "node:fs/promises";
+import { mkdir as En, mkdtemp as On, open as yi, readFile as wi, realpath as _e, rm as jn, rmdir as bi, unlink as We, writeFile as _t } from "node:fs/promises";
 import { tmpdir as Nn } from "node:os";
 import { createInterface as qn } from "node:readline";
 import { once as In } from "node:events";
@@ -1346,7 +1346,7 @@ import {
   SettingsManager as Mn
 } from "@earendil-works/pi-coding-agent";
 import { Type as Cn } from "typebox";
-var Ln = Tn(kn), _t = /^(?:git:)?(?:github\.com\/|https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)baxassist\/bax-pi-agent(?:\.git)?$/, bt = "bax.pi.update.checkpoint", An = "bax.pi.update.notice", de = class extends Error {
+var Ln = Tn(kn), xt = /^(?:git:)?(?:github\.com\/|https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)baxassist\/bax-pi-agent(?:\.git)?$/, bt = "bax.pi.update.checkpoint", An = "bax.pi.update.notice", de = class extends Error {
 };
 function z(n, e) {
   if (!n) throw new de(e);
@@ -1369,7 +1369,7 @@ async function Rn(n, e) {
   let r = await On(A(Nn(), "bax-pi-preflight-"));
   try {
     let s = A(r, "bax-extension.ts");
-    await xt(s, await D(n, "show", `${e}:bax-extension.ts`), { mode: 384 });
+    await _t(s, await D(n, "show", `${e}:bax-extension.ts`), { mode: 384 });
     let d = Sn(
       "pi",
       [
@@ -1408,7 +1408,7 @@ async function Rn(n, e) {
 async function Dn(n, e, i) {
   let r = n.getCommands().find((y) => y.name === "bax-update" && y.source === "extension")?.sourceInfo;
   z(
-    r && r.origin === "package" && (r.scope === "user" || r.scope === "project") && _t.test(r.source),
+    r && r.origin === "package" && (r.scope === "user" || r.scope === "project") && xt.test(r.source),
     "Нужна обычная установка официального Git-пакета без закреплённого ref. Временная или локальная копия не изменена."
   );
   let s = Pn(), d = e.cwd, a = new $n({
@@ -1421,9 +1421,9 @@ async function Dn(n, e, i) {
     f.length === 1 && u.source === r.source && u.scope === r.scope && u.installedPath,
     "Установка не найдена однозначно. Другие пакеты не обновлялись."
   );
-  let l = await xe(u.installedPath);
+  let l = await _e(u.installedPath);
   z(
-    await xe(A(l, "bax-extension.ts")) === await xe(r.path) && _t.test(await D(l, "config", "--get", "remote.origin.url")),
+    await _e(A(l, "bax-extension.ts")) === await _e(r.path) && xt.test(await D(l, "config", "--get", "remote.origin.url")),
     "Источник работающего расширения не совпадает с установленным пакетом."
   );
   let h = A(l, ".git", "bax-update.lock"), g;
@@ -1464,8 +1464,8 @@ async function Dn(n, e, i) {
           "Предыдущее обновление не подтверждено или каталог восстановления недоступен. Пакет не изменён."
         );
       }
-      await xt(A(L, "recover.mjs"), S + `
-`, { flag: "wx", mode: 384 }), await xt(
+      await _t(A(L, "recover.mjs"), S + `
+`, { flag: "wx", mode: 384 }), await _t(
         A(L, "revisions.json"),
         JSON.stringify({ before: y, target: k, branch: w }),
         { flag: "wx", mode: 384 }
@@ -1497,17 +1497,17 @@ async function Dn(n, e, i) {
 }
 async function zn(n, e) {
   let i = n.getCommands().find((f) => f.name === "bax-update" && f.source === "extension")?.sourceInfo;
-  if (!i || i.origin !== "package" || !_t.test(i.source)) return;
-  let r = await xe(A(i.path, "..")), s = A(r, ".git"), d = A(s, "bax-update-recovery"), a = await yi(A(s, "bax-update.lock"), "wx", 384);
+  if (!i || i.origin !== "package" || !xt.test(i.source)) return;
+  let r = await _e(A(i.path, "..")), s = A(r, ".git"), d = A(s, "bax-update-recovery"), a = await yi(A(s, "bax-update.lock"), "wx", 384);
   try {
-    if (await xe(d) !== d || await D(r, "rev-parse", "HEAD") !== e || JSON.parse(await wi(A(d, "revisions.json"), "utf8")).target !== e) return;
+    if (await _e(d) !== d || await D(r, "rev-parse", "HEAD") !== e || JSON.parse(await wi(A(d, "revisions.json"), "utf8")).target !== e) return;
     for (let f of ["revisions.json", "recover.mjs"]) await We(A(d, f));
     await bi(d);
   } finally {
     await a.close(), await We(A(s, "bax-update.lock"));
   }
 }
-function xi(n, e, i) {
+function _i(n, e, i) {
   let r = !1, s = !1, d = !1, a = 0, f, u, l, h = (E) => {
     let w = i.binding();
     return w ? `${E.sessionManager.getSessionId()}:${w.agent}:${w.install_id}` : void 0;
@@ -1623,7 +1623,7 @@ function Rs(n) {
   }, J = (t) => ({
     content: [{ type: "text", text: JSON.stringify(t) }],
     details: void 0
-  }), U = () => g ? "waiting" : e.isIdle() ? "ready" : "busy", _ = () => e.sessionManager.getBranch(), v = (t) => t ? `${t.provider}/${t.id}` : "", I = new Fe((t, c) => n.appendEntry(t, c), S), X = !1, $, G = xi(n, ae.version, {
+  }), U = () => g ? "waiting" : e.isIdle() ? "ready" : "busy", x = () => e.sessionManager.getBranch(), v = (t) => t ? `${t.provider}/${t.id}` : "", I = new Fe((t, c) => n.appendEntry(t, c), S), X = !1, $, G = _i(n, ae.version, {
     busy: () => K || !!re() || !!g || !!(k.size || y.size || E.size) || u,
     binding: () => s?.send || a?.online ? $ : void 0,
     reserve: async () => {
@@ -1651,7 +1651,7 @@ function Rs(n) {
   }
   let Ve = () => e.scopedModels.length ? e.scopedModels.map((t) => t.model) : e.modelRegistry.getAvailable();
   function re() {
-    let t = _().reverse().find((o) => o.type === "custom" && o.customType === "bax.pi.next-model"), c = t?.type === "custom" ? t.data : void 0;
+    let t = x().reverse().find((o) => o.type === "custom" && o.customType === "bax.pi.next-model"), c = t?.type === "custom" ? t.data : void 0;
     return c && c.agent === $?.agent && c.install_id === $.install_id && c.session === i ? c : void 0;
   }
   function ve(t, c) {
@@ -1701,8 +1701,8 @@ function Rs(n) {
   }
   let fe = /* @__PURE__ */ new Map();
   function kt() {
-    y.clear(), fe.clear(), l = !1, I.restore(_());
-    for (let t of _())
+    y.clear(), fe.clear(), l = !1, I.restore(x());
+    for (let t of x())
       if (t.type === "custom") {
         if (t.customType === "bax.pi.approvals" && (l = t.data === !0), t.customType === "bax.pi.question" && t.data && typeof t.data == "object" && "question_id" in t.data && typeof t.data.question_id == "string" && y.set(t.data.question_id, t.data), t.customType === "bax.pi.group" && Array.isArray(t.data))
           for (let c of t.data) M.test(c?.question_id) && y.set(c.question_id, c);
@@ -1722,7 +1722,7 @@ function Rs(n) {
   }
   function ue() {
     if (!f()) return;
-    let t = _();
+    let t = x();
     if (h === t.length) return;
     let c = lt(t);
     for (let o = h; o < t.length; o++) {
@@ -1761,7 +1761,7 @@ function Rs(n) {
     S("caps", { mode: "project", supports: St(), remember: !1, voice_jobs: !0 }), S("session.changed", { title: n.getSessionName() || "Разговор pi" }), S("status", { state: U() }), se();
   }
   function Ee(t, c, o) {
-    let m = _().filter((p) => p.type === "compaction").map((p) => ({
+    let m = x().filter((p) => p.type === "compaction").map((p) => ({
       id: p.id,
       at: Date.parse(p.timestamp) / 1e3,
       before: { used: p.tokensBefore, max: e.model?.contextWindow }
@@ -1797,7 +1797,7 @@ function Rs(n) {
   }
   function it() {
     if ([...F.values()].some((t) => t.proposed))
-      for (let t of _().reverse()) {
+      for (let t of x().reverse()) {
         if (t.type !== "custom_message" || t.customType !== W) continue;
         let c = t.details?.rid, o = c && F.get(c);
         if (!(!o || !o.proposed) && (F.delete(o.rid), k.delete(o.rid), ee.delete(o.rid), o.answer && Se(o.answer), o.client ? I.start(o.client, o.run) : S("run.received", { rid: o.rid }), !F.size))
@@ -1817,8 +1817,8 @@ function Rs(n) {
   }
   async function rt(t, c) {
     let o = (p, b = {}) => {
-      let x = c(p, { session: i, ...b });
-      return x && ["run.received", "voice.accepted", "error"].includes(p) && (w.observe(p, b), pe()), x;
+      let _ = c(p, { session: i, ...b });
+      return _ && ["run.received", "voice.accepted", "error"].includes(p) && (w.observe(p, b), pe()), _;
     }, m = (p, b = "validation_error") => o("error", {
       rid: t.rid,
       operation: t.type,
@@ -1836,9 +1836,9 @@ function Rs(n) {
         return m("Разговор изменился. Откройте его заново.");
       if (t.type === "subscribe" || t.type === "history") {
         t.type === "subscribe" && (N = !0, Qe());
-        let p = Number.isSafeInteger(t.limit) ? Math.min(100, Math.max(1, t.limit)) : 50, b = _();
-        for (let x of Ae(b, t.type === "history" ? t.before : 0, p, i))
-          o("message", { ...x, history_rid: t.rid });
+        let p = Number.isSafeInteger(t.limit) ? Math.min(100, Math.max(1, t.limit)) : 50, b = x();
+        for (let _ of Ae(b, t.type === "history" ? t.before : 0, p, i))
+          o("message", { ..._, history_rid: t.rid });
         t.type === "subscribe" && (h = b.length, ce(!0)), o("history.done", { history_rid: t.rid, view: Et(!0) });
         return;
       }
@@ -1852,7 +1852,7 @@ function Rs(n) {
           }
           if (!t.voice_job_id && t.client_id !== void 0 && t.client_id !== t.rid)
             return m("Идентификаторы запроса не совпадают.", "idempotency_conflict");
-          let x = Jn("sha256").update(
+          let _ = Jn("sha256").update(
             JSON.stringify([
               $?.agent,
               i,
@@ -1868,13 +1868,13 @@ function Rs(n) {
             ])
           ).digest("hex"), T = () => m("С тем же идентификатором уже отправлены другие данные.", "idempotency_conflict");
           if (k.has(t.rid))
-            return ee.get(t.rid) !== x ? T() : void 0;
+            return ee.get(t.rid) !== _ ? T() : void 0;
           let j = e.sessionManager.getEntries().reverse(), P = j.find(
             (q) => q.type === "custom_message" && q.customType === W && q.details?.rid === t.rid
           );
           if (P?.type === "custom_message") {
             let q = P.details.digest;
-            if (q && q !== x) return T();
+            if (q && q !== _) return T();
             if (q && !t.voice_job_id) return o("run.received", { rid: t.rid });
             if (q && t.voice_job_id) {
               let Y = I.lookup(t);
@@ -1893,7 +1893,7 @@ function Rs(n) {
             (q) => q.type === "custom" && ["bax.pi.intent", "bax.pi.rejected"].includes(q.customType) && q.data?.rid === t.rid
           );
           if (B?.type === "custom")
-            return B.data.digest !== x ? T() : B.customType === "bax.pi.rejected" ? m(B.data.reason, "delivery_rejected") : o("error", {
+            return B.data.digest !== _ ? T() : B.customType === "bax.pi.rejected" ? m(B.data.reason, "delivery_rejected") : o("error", {
               operation: "run",
               rid: t.rid,
               code: "delivery_uncertain",
@@ -1912,9 +1912,9 @@ function Rs(n) {
               return m(vt(q));
             }
           let It = s?.send, Si = s;
-          k.add(t.rid), ee.set(t.rid, x);
+          k.add(t.rid), ee.set(t.rid, _);
           try {
-            n.appendEntry("bax.pi.intent", { rid: t.rid, digest: x });
+            n.appendEntry("bax.pi.intent", { rid: t.rid, digest: _ });
             let q = await De(b, r + ".uploads");
             if (!It || It !== s?.send) {
               k.delete(t.rid), ee.delete(t.rid), t.voice_job_id && Si === s && I.discard(t.client_id);
@@ -1975,15 +1975,15 @@ function Rs(n) {
           let p = t.rid ?? V();
           if (t.scope !== "turn" || !M.test(p)) return m("Нужны текущий ход и ID запроса отмены.");
           let b = e.sessionManager.getEntries().reverse().find(
-            (x) => x.type === "custom" && x.customType === "bax.pi.cancel" && x.data?.rid === p
+            (_) => _.type === "custom" && _.customType === "bax.pi.cancel" && _.data?.rid === p
           );
           if (b?.type === "custom") {
-            let x = b.data;
+            let _ = b.data;
             return o("status", {
               state: U(),
               rid: t.rid,
-              cancel_turn: x.run,
-              cancel_result: x.phase === "requested" ? "unknown" : x.phase
+              cancel_turn: _.run,
+              cancel_result: _.phase === "requested" ? "unknown" : _.phase
             });
           }
           if (!O || e.isIdle() || Z || t.expected_turn && t.expected_turn !== O)
@@ -2010,7 +2010,7 @@ function Rs(n) {
         case "model.set": {
           let p;
           if (t.type === "model.set") {
-            let b = Ve().find((x) => v(x) === t.model);
+            let b = Ve().find((_) => v(_) === t.model);
             if (!$ || K || u || !b || !Ge(b).includes(t.effort))
               return m("Модель или уровень рассуждения сейчас недоступны.");
             n.appendEntry("bax.pi.next-model", {
@@ -2044,7 +2044,7 @@ function Rs(n) {
             return;
           }
           let p = y.get(t.question_id);
-          if (!p || t.verdict !== "choice" || typeof t.option != "string" || !t.option.trim() || t.option.length > 8e3 || !M.test(t.rid))
+          if (p && t.rid === void 0 && (t = { ...t, rid: p.question_id }), !p || t.verdict !== "choice" || typeof t.option != "string" || !t.option.trim() || t.option.length > 8e3 || !M.test(t.rid))
             return m("Нет такого открытого вопроса или ответа.");
           if (k.has(t.rid)) return;
           if (k.size >= 32) return m("Очередь pi заполнена.");
@@ -2055,16 +2055,16 @@ function Rs(n) {
           let b = `${p.text}
 Ответ: ${t.option}`;
           if (p.group_id) {
-            let x = { group: p.group_id, id: p.question_id, index: p.index, content: b };
+            let _ = { group: p.group_id, id: p.question_id, index: p.index, content: b };
             if ([...y.values()].some(
               (j) => j.group_id === p.group_id && j.question_id !== p.question_id
             )) {
-              n.appendEntry("bax.pi.group.answer", x), Se(p.question_id);
+              n.appendEntry("bax.pi.group.answer", _), Se(p.question_id);
               return;
             }
-            b = [..._().flatMap(
+            b = [...x().flatMap(
               (j) => j.type === "custom" && j.customType === "bax.pi.group.answer" && j.data?.group === p.group_id ? [j.data] : []
-            ), x].sort((j, P) => j.index - P.index).map((j) => j.content).join(`
+            ), _].sort((j, P) => j.index - P.index).map((j) => j.content).join(`
 
 `);
           }
@@ -2096,10 +2096,10 @@ function Rs(n) {
     for (let t of E.values()) t({ status: "unknown" });
   }
   function he(t) {
-    if (st(), $ = { agent: t.agent, install_id: t.install_id }, ie = "connecting", h = _().length, t.mode === "project" || t.mode === "history") {
+    if (st(), $ = { agent: t.agent, install_id: t.install_id }, ie = "connecting", h = x().length, t.mode === "project" || t.mode === "history") {
       let c = n.getCommands().find((o) => o.name === "bax-connect" && o.source === "extension")?.sourceInfo?.path;
       if (t.mode === "project") {
-        a = new Je(n, e, _i(r), r, t, c ?? "", ae.version, {
+        a = new Je(n, e, xi(r), r, t, c ?? "", ae.version, {
           afterHistory: () => {
             ce(!0), a?.verified && (se(), S("model.settings", ve()));
           },
@@ -2127,14 +2127,14 @@ function Rs(n) {
               });
             await rt(o, m);
           },
-          modelsFile: Bn(_e(), "models.json"),
+          modelsFile: Bn(xe(), "models.json"),
           turn: () => O || null,
           blocked: () => K || u || !!g || !!y.size,
           status: (o) => {
             ie = o, o === "ready" ? (ne = (/* @__PURE__ */ new Date()).toISOString(), G.ready(e)) : g?.finish(!1), e.ui.setStatus("bax", `Бакс: ${o === "ready" ? "координатор подключён" : Ze()}`);
           },
           read: (o) => Ae(
-            _(),
+            x(),
             o.type === "history" ? o.before : 0,
             Number.isSafeInteger(o.limit) ? Math.max(1, Math.min(100, o.limit)) : 50,
             i
@@ -2143,7 +2143,7 @@ function Rs(n) {
         return;
       }
       d = new Ue(
-        _i(r),
+        xi(r),
         t,
         { path: e.cwd, agent_version: ae.version, session_id: i, mode: "history" },
         c ?? "",
@@ -2154,7 +2154,7 @@ function Rs(n) {
             ie = o, o === "ready" && (ne = (/* @__PURE__ */ new Date()).toISOString()), e.ui.setStatus("bax", `Бакс: ${o === "ready" ? "просмотр подключён" : o}`);
           },
           read: (o) => Ae(
-            _(),
+            x(),
             o.type === "history" ? o.before : 0,
             Number.isSafeInteger(o.limit) ? Math.min(100, Math.max(1, o.limit)) : 50,
             i
@@ -2184,11 +2184,11 @@ function Rs(n) {
   }
   n.on("session_start", async (t, c) => {
     if (e = c, i = c.sessionManager.getSessionId(), kt(), G.restore(c), !c.hasUI) return;
-    r = await Bt(_e(), c.cwd, i);
+    r = await Bt(xe(), c.cwd, i);
     let o = await te(r);
     o && he(o);
   }), n.on("session_shutdown", st), n.on("session_tree", () => {
-    jt(), g?.finish(!1), kt(), h = _().length, a?.moved(), s?.send && Qe();
+    jt(), g?.finish(!1), kt(), h = x().length, a?.moved(), s?.send && Qe();
   }), n.on("before_agent_start", (t) => {
     Ye(t.systemPromptOptions);
   });
@@ -2200,15 +2200,15 @@ function Rs(n) {
     if (!c.hasUI || !["interactive", "rpc"].includes(t.source)) return m;
     if (!o || t.images?.length)
       return c.ui.notify("Регистрация не передана модели. Вставьте только строку регистрации и адрес релея.", "warning"), m;
-    let p = e, b = i, x = r, T = () => p === e && b === i && x === r && c.sessionManager.getSessionId() === b && c.isIdle() && !c.hasPendingMessages() && !O && !g && !y.size && !u && !K;
-    if (ot || !x || !T())
+    let p = e, b = i, _ = r, T = () => p === e && b === i && _ === r && c.sessionManager.getSessionId() === b && c.isIdle() && !c.hasPendingMessages() && !O && !g && !y.size && !u && !K;
+    if (ot || !_ || !T())
       return c.ui.notify("Регистрация не передана модели. Дождитесь свободного разговора.", "warning"), m;
     ot = !0;
     try {
-      if ($ || await te(x))
+      if ($ || await te(_))
         c.ui.notify("У разговора уже есть привязка. Она не изменена. Состояние: /bax-status.", "info");
-      else if (T() && await c.ui.confirm("Подключить Бакс?", `Владелец агента ${o.agent} получит историю этой ветки и сможет ставить задачи с правами pi. Релей: ${new URL(o.url).origin}`) && T() && !$ && !await te(x) && T()) {
-        let j = await Me(_e(), x, o, () => T() && !$);
+      else if (T() && await c.ui.confirm("Подключить Бакс?", `Владелец агента ${o.agent} получит историю этой ветки и сможет ставить задачи с правами pi. Релей: ${new URL(o.url).origin}`) && T() && !$ && !await te(_) && T()) {
+        let j = await Me(xe(), _, o, () => T() && !$);
         T() && !$ && he(j);
       }
     } catch {
@@ -2235,7 +2235,7 @@ function Rs(n) {
           return c.ui.notify("Этот разговор уже использует координатор.", "info");
         if (b) {
           if (b.mode) return c.ui.notify("Сначала отключите режим просмотра.", "warning");
-          let x = $, T = r, j = i, P = () => $ === x && r === T && i === j && c.isIdle() && !O && !k.size && !F.size && !oe.size && !y.size && !g && !E.size && !u && !K && !c.hasPendingMessages();
+          let _ = $, T = r, j = i, P = () => $ === _ && r === T && i === j && c.isIdle() && !O && !k.size && !F.size && !oe.size && !y.size && !g && !E.size && !u && !K && !c.hasPendingMessages();
           if (!P())
             return c.ui.notify("Переход невозможен во время работы или при открытом вопросе.", "warning");
           if (!await c.ui.confirm(
@@ -2261,7 +2261,7 @@ function Rs(n) {
       await c.ui.confirm(
         "Подключить Бакс?",
         o === "history" ? `Только просмотр: владелец агента увидит переписку и сможет переключаться между явно подключёнными окнами. Выполнение задач с телефона запрещено. Релей: ${p.url}` : o === "project" ? `Владелец агента сможет выбирать подключённые окна и поручать отдельные задачи с правами pi. Без проверяемого исполнителя доступен только просмотр. Релей: ${p.url}` : `Владелец агента получит историю этой ветки и сможет ставить задачи с вашими правами pi. Релей: ${p.url}`
-      ) && he(await Me(_e(), r, o ? { ...p, mode: o } : p));
+      ) && he(await Me(xe(), r, o ? { ...p, mode: o } : p));
     }
   }), n.registerCommand("bax-attach", {
     description: "Выбрать регистрацию этого проекта без нового ключа",
@@ -2274,9 +2274,9 @@ function Rs(n) {
         return;
       }
       let m = o.map(
-        (x) => `${x.agent} · ${x.mode === "history" ? "только просмотр" : x.mode === "project" ? "очередь проекта" : "история и инструменты"}`
+        (_) => `${_.agent} · ${_.mode === "history" ? "только просмотр" : _.mode === "project" ? "очередь проекта" : "история и инструменты"}`
       ), p = await c.ui.select("Какому агенту открыть этот разговор?", m), b = p && o[m.indexOf(p)];
-      b && he(await Me(_e(), r, b));
+      b && he(await Me(xe(), r, b));
     }
   }), n.registerCommand("bax-status", {
     description: "Связь с Баксом без обращения к модели",
@@ -2306,9 +2306,9 @@ function Rs(n) {
         c.ui.notify("Нет открытых вопросов Бакса.", "info");
         return;
       }
-      let b = o.map((P, B) => `${B + 1}. ${P.text}`), x = await c.ui.select("Вопрос Бакса", b);
-      if (!x) return;
-      let T = o[b.indexOf(x)];
+      let b = o.map((P, B) => `${B + 1}. ${P.text}`), _ = await c.ui.select("Вопрос Бакса", b);
+      if (!_) return;
+      let T = o[b.indexOf(_)];
       if (!T) return;
       let j = await c.ui.input(T.text, T.options?.join(" / "));
       !j?.trim() || m !== $ || p !== i || !y.has(T.question_id) || await rt(
@@ -2340,7 +2340,7 @@ function Rs(n) {
     let b = JSON.stringify(t.input);
     if (b.length > 8e3)
       return { block: !0, reason: "Вызов слишком длинный для полной проверки на телефоне." };
-    let x = {
+    let _ = {
       question_id: V(),
       kind: "permission",
       tool: t.toolName,
@@ -2352,9 +2352,9 @@ function Rs(n) {
     if (!await new Promise((j) => {
       let P = () => H(!1), B = setTimeout(P, 12e4);
       function H(je) {
-        clearTimeout(B), c.signal?.removeEventListener("abort", P), g = void 0, S("question.resolved", { question_id: x.question_id, delivery: "accepted" }), S("status", { state: U() }), ke.delete(x.question_id), ce(), j(je);
+        clearTimeout(B), c.signal?.removeEventListener("abort", P), g = void 0, S("question.resolved", { question_id: _.question_id, delivery: "accepted" }), S("status", { state: U() }), ke.delete(_.question_id), ce(), j(je);
       }
-      g = { card: x, finish: H, executor: p }, c.signal?.addEventListener("abort", P, { once: !0 }), ce(), S("status", { state: "waiting" });
+      g = { card: _, finish: H, executor: p }, c.signal?.addEventListener("abort", P, { once: !0 }), ce(), S("status", { state: "waiting" });
     })) return o;
   });
   let ge, ye;
@@ -2413,7 +2413,7 @@ function Rs(n) {
   }), n.on("turn_start", () => {
     if (ye) {
       let t = ye;
-      ye = void 0, O === t.run && _().some(
+      ye = void 0, O === t.run && x().some(
         (c) => c.type === "custom_message" && c.customType === W && c.details?.coordinator_receipt === t.coordinator_receipt
       ) && Nt(t.rid, t.voice_client);
     }
@@ -2500,8 +2500,8 @@ function Rs(n) {
       let o = c.questions ?? [{ text: c.text, options: c.options ?? [] }], m = o.length > 1 ? V() : void 0;
       if (!s?.send || y.size + o.length > 16)
         throw Error("Нет связи или очередь вопросов заполнена.");
-      let p = o.map(({ text: x, options: T }, j) => ({
-        text: x,
+      let p = o.map(({ text: _, options: T }, j) => ({
+        text: _,
         options: T,
         question_id: V(),
         kind: "choice",
@@ -2512,9 +2512,9 @@ function Rs(n) {
       }));
       n.appendEntry(m ? "bax.pi.group" : "bax.pi.question", m ? p : p[0]);
       let b = y.size === 0;
-      for (let x of p) y.set(x.question_id, x);
+      for (let _ of p) y.set(_.question_id, _);
       return b && !g && ce(), J(
-        m ? { group_id: m, question_ids: p.map((x) => x.question_id) } : { question_id: p[0].question_id }
+        m ? { group_id: m, question_ids: p.map((_) => _.question_id) } : { question_id: p[0].question_id }
       );
     }
   }), n.registerTool({
@@ -2537,7 +2537,7 @@ function Rs(n) {
       if (!s?.send) throw Error("Бакс не подключён.");
       let o = V(), m = O, p = me, b = i;
       return J(
-        await new Promise((x) => {
+        await new Promise((_) => {
           let T = setTimeout(() => j({ status: "unknown" }), 1e4);
           function j(P) {
             if (clearTimeout(T), !E.delete(o)) return;
@@ -2547,7 +2547,7 @@ function Rs(n) {
               "invalid_text",
               "invalid_publication_key"
             ].includes(P.reason ?? "") ? P.reason : void 0;
-            i === b && n.appendEntry("bax.pi.feed.receipt", { rid: o, turn_id: m, traceparent: p, status: B, reason: H }), x({
+            i === b && n.appendEntry("bax.pi.feed.receipt", { rid: o, turn_id: m, traceparent: p, status: B, reason: H }), _({
               status: B,
               reason: H,
               ...B === "published" && {

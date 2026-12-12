@@ -702,6 +702,9 @@ export default function (pi: ExtensionAPI) {
           return;
         }
         const q = questions.get(f.question_id);
+        // Legacy iOS identifies a choice by its card only. Use that card's own
+        // UUID as the stable delivery id; never infer a question from selection.
+        if (q && f.rid === undefined) f = {...f, rid: q.question_id};
         if (
           !q ||
           f.verdict !== 'choice' ||
