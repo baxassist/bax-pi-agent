@@ -108,7 +108,7 @@ export async function connectWorker(
         if (
           lifecycle.control &&
           f.session === session &&
-          (f.type === 'voice.status' || windowControls.includes(f.type))
+          (f.type === 'voice.status' || ['managed.prepare','managed.release','managed.abort','managed.archived'].includes(f.type) || windowControls.includes(f.type))
         ) {
           let replied = false;
           const reply = (type, fields) => {

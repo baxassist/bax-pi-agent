@@ -42,6 +42,7 @@ export class CoordinatorQueue {
         PRAGMA fullfsync=ON; PRAGMA secure_delete=ON;
         CREATE TABLE IF NOT EXISTS project (id INTEGER PRIMARY KEY CHECK(id=1), selected TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS archived_window (session TEXT PRIMARY KEY, title TEXT NOT NULL, branch TEXT NOT NULL, executor TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS archived_launch (session TEXT PRIMARY KEY, policy TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS catalog_request (rid TEXT PRIMARY KEY, fingerprint TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS delivery (
           seq INTEGER PRIMARY KEY, client TEXT UNIQUE NOT NULL, route TEXT NOT NULL, digest TEXT NOT NULL,
@@ -204,13 +205,16 @@ export class CoordinatorQueue {
     return 'new';
   }
   archived(session) { return !!this.#db.prepare('SELECT 1 FROM archived_window WHERE session=?').get(session); }
+  canRestore({session,branch,executor}){return !!this.#db.prepare('SELECT 1 FROM archived_window WHERE session=? AND branch=? AND executor=?').get(session,branch,executor);}
+  launchPolicy(session){return this.#db.prepare('SELECT policy FROM archived_launch WHERE session=?').get(session)?.policy;}
   archivePage(after) {
-    return this.#db.prepare('SELECT session,title FROM archived_window WHERE session>? ORDER BY session LIMIT 51').all(after);
+    return this.#db.prepare('SELECT session,title,policy FROM archived_window LEFT JOIN archived_launch USING(session) WHERE session>? ORDER BY session LIMIT 51').all(after);
   }
-  archive({session, branch, executor}, title) {
+  archive({session, branch, executor}, title, policy) {
     return this.#transaction(db => {
       if (this.archived(session) || db.prepare("SELECT 1 FROM delivery WHERE state IN ('queued','uncertain') AND json_extract(route,'$[0]')=? LIMIT 1").get(session)) return false;
       db.prepare('INSERT INTO archived_window(session,title,branch,executor) VALUES(?,?,?,?)').run(session,title,branch,executor);
+      if(typeof policy==='string' && /^[a-f0-9]{64}$/.test(policy))db.prepare('INSERT INTO archived_launch VALUES(?,?)').run(session,policy);
       db.prepare("UPDATE project SET selected='' WHERE selected=?").run(session);
       return true;
     });
@@ -218,7 +222,7 @@ export class CoordinatorQueue {
   restoreSelection({session,branch,executor}) {
     return this.#transaction(db => {
       if(!db.prepare('DELETE FROM archived_window WHERE session=? AND branch=? AND executor=?').run(session,branch,executor).changes)return false;
-      this.select(session);return true;
+      db.prepare('DELETE FROM archived_launch WHERE session=?').run(session);this.select(session);return true;
     });
   }
   hasOutstanding() {

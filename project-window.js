@@ -83,8 +83,9 @@ export class ProjectWindow {
             turn !== this.handlers.turn()
           )
             return null;
-          this.verified = !!executor;
-          return {session, branch, turn, executor};
+          const allowed=(!this.handlers.expectedExecutor || executor===this.handlers.expectedExecutor) ? executor : null;
+          this.verified = !!allowed;
+          return {session, branch, turn, executor:allowed,launchProof:this.handlers.launchProof};
         };
         this.#route = route;
         this.#pump = nativePump(
@@ -94,7 +95,8 @@ export class ProjectWindow {
           route,
           () => this.ctx.isIdle() && !this.handlers.blocked(),
           this.file + '.uploads',
-          (code) => this.#status(code)
+          (code) => this.#status(code),
+          this.handlers.creationEnabled
         );
         void this.#pump.wake();
         await worker.closed;

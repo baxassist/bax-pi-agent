@@ -47,9 +47,11 @@ export class ProjectOwner {
   rememberCommand(rid, fields) { return this.#queue.rememberCommand(rid, fields); }
   archived(session) { return this.#queue.archived(session); }
   archivePage(after) { return this.#queue.archivePage(after); }
-  archive(expected, lease, title) {
+  canRestore(lease){this.#verify(lease);return !!lease.route && this.#queue.canRestore(lease.route);}
+  launchPolicy(session){return this.#queue.launchPolicy(session);}
+  archive(expected, lease, title, policy) {
     this.#verify(lease);
-    if (this.#updating || this.#selected !== expected || !lease.route || lease.turn || !this.#queue.archive(lease.route,title)) return false;
+    if (this.#updating || this.#selected !== expected || !lease.route || lease.turn || !this.#queue.archive(lease.route,title,policy)) return false;
     this.#selected = this.#queue.selected();
     return true;
   }

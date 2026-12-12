@@ -3,12 +3,14 @@
 import {windowControls, projectLive, windowTitle} from './project-commands.js';
 import {uuid} from './registration.js';
 import {Relay} from './relay.js';
+import {randomUUID} from 'node:crypto';
 
 export class OwnerRelay {
   #owner;
   #relay;
   #workers = new Map();
   #online = false;
+  #creating;
   #selectionEpoch = 0;
   #historyOnly;
   #nativeProject = false;
@@ -20,6 +22,7 @@ export class OwnerRelay {
       {...identity, session_id: owner.list().selected},
       {
         status: (s) => {
+          if(this.#online && s!=='ready')this.#selectionEpoch++;
           this.#online = s === 'ready';
           for (const {worker} of this.#workers.values()) worker.status(s);
         },
@@ -40,7 +43,9 @@ export class OwnerRelay {
     return {
       update: (begin) => this.#owner.update(lease, begin),
       report: (state) => {
-        const wasVerified = !!lease.route;
+        const wasVerified = !!lease.route, previousCreate=lease.create;
+        lease.create=worker.nativeTurns && typeof state.create==='string' && /^[a-f0-9]{64}$/.test(state.create) ? state.create : null;
+        lease.launchProof=state.launchProof;
         for (const {client} of this.#owner.report(lease, state))
           this.#relay.send?.('error', {
             session,
@@ -53,10 +58,11 @@ export class OwnerRelay {
         if (
           this.#nativeProject &&
           this.#online &&
-          wasVerified !== !!lease.route &&
+          (wasVerified !== !!lease.route || previousCreate!==lease.create) &&
           (!this.#owner.list().selected || this.#owner.list().selected === session)
         )
           this.#announce();
+        if(this.#creating?.child===session && lease.route)this.#creating.arrived();
       },
       live: (type, fields) => {
         if (
@@ -154,6 +160,7 @@ export class OwnerRelay {
             : []),
         ],
         live_sessions_only: true,
+        window_create: !!(verified && row.lease.create),
         window_archive: [...this.#workers.values()].some(w=>w.worker.nativeTurns && w.lease.route),
         readonly: !verified,
         voice_jobs: !!(verified && row.worker.nativeTurns),
@@ -186,11 +193,42 @@ export class OwnerRelay {
         delivery: 'rejected',
         message,
       });
+    if(typeof f.type==='string' && f.type.startsWith('managed.'))return reject('unsupported','Внутренняя команда окна.');
+    const restoreClosed=f.type==='session.select' && f.archived===true && uuid.test(f.session) && !this.#workers.has(f.session);
+    if(f.type==='session.select' && (f.session==='new' || restoreClosed)){
+      const policy=restoreClosed && this.#owner.launchPolicy(f.session);
+      const source=restoreClosed ? (policy && [...this.#workers.values()].find(w=>w.lease.create===policy && w.lease.route && !this.#owner.archived(w.lease.session))) : this.#workers.get(selected),epoch=this.#selectionEpoch;
+      if(!this.#nativeProject || !source?.lease.route || !source.lease.create || selected!==f.expected_session || !uuid.test(f.rid) || (f.archived && !restoreClosed) || (f.feed_prompt!==undefined && (typeof f.feed_prompt!=='string'||Buffer.byteLength(f.feed_prompt)>8192)))return reject('unavailable','Нет локального разрешения на создание для этого окна.');
+      if(this.#creating || live.length>=8)return reject('busy','Дождитесь окончания запуска или закройте свободное окно.');
+      if(this.#owner.rememberCommand(f.rid,[restoreClosed?'reopen':'create',selected,f.session])!=='new')return reject('stale_request','Команда создания уже учтена. Проверьте список разговоров.');
+      const child=restoreClosed?f.session:randomUUID(),sender=source.lease.session,executor=source.lease.route.executor,branch=source.lease.route.branch;
+      let arrived;const arrival=new Promise(resolve=>{arrived=resolve;});this.#creating={child,arrived};
+      const valid=()=>this.#online && epoch===this.#selectionEpoch && this.#owner.list().selected===selected && this.#workers.get(sender)===source && source.lease.create && (!restoreClosed || source.lease.create===policy) && source.lease.route?.executor===executor && source.lease.route.branch===branch;
+      const control=(type,feed)=>new Promise((resolve,reject)=>{
+        const timer=setTimeout(()=>reject(Error()),14000);
+        source.worker.frame({type,session:sender,child,rid:f.rid,restore:restoreClosed,...(feed!==undefined&&{feed})},(t,row)=>{clearTimeout(timer);if(t==='managed.result' && row.child===child && row.rid===f.rid)resolve(row);else reject(Error());});
+      });
+      let releaseSent=false,deadline;
+      try{
+        const {proof}=await control('managed.prepare',f.feed_prompt??'');
+        await Promise.race([arrival,new Promise((_,no)=>{deadline=setTimeout(()=>no(Error()),3500);})]);
+        const row=this.#workers.get(child);
+        if(!valid() || typeof proof!=='string' || row?.lease.launchProof!==proof || row?.lease.route?.executor!==executor || (restoreClosed && !this.#owner.canRestore(row.lease)))throw Error();
+        releaseSent=true;await control('managed.release');
+        if(!valid() || this.#workers.get(child)!==row || row.lease.route?.executor!==executor || !this.#owner.select(selected,child,restoreClosed))throw Error();
+        this.#creating=undefined;this.#selectionEpoch++;this.#announce(f.rid);
+        return this.#onFrame({type:'history',session:child,rid:f.rid},reply);
+      }catch{
+        source.worker.frame({type:'managed.abort',session:sender,child,rid:f.rid},()=>false);
+        return reply('error',{session:f.session,operation:f.type,rid:f.rid,code:releaseSent?'delivery_uncertain':'unavailable',delivery:releaseSent?'unknown':'rejected',message:'Новый разговор не выбран. Проверьте список; команда не будет повторена.'});
+      }finally{clearTimeout(deadline);this.#creating=undefined;}
+    }
+    if(this.#creating && f.session===this.#creating.child)return reject('busy','Новый разговор ещё не подтверждён.');
     if (f.type === 'sessions.list') {
       if (f.archived && !this.#historyOnly && [...this.#workers.values()].some(w=>w.worker.nativeTurns && w.lease.route)) {
         if(f.cursor && !uuid.test(f.cursor))return reject('validation_error','Некорректная страница архива.');
         const rows=this.#owner.archivePage(f.cursor||'');
-        return reply('sessions',{selected, archived:true,append:!!f.cursor,next_cursor:rows.length>50?rows[49].session:null,items:rows.slice(0,50).map(row=>({...row,archived:true,current:false,state:this.#workers.get(row.session)?.worker.state()||'offline'}))});
+        return reply('sessions',{selected, archived:true,append:!!f.cursor,next_cursor:rows.length>50?rows[49].session:null,items:rows.slice(0,50).map(row=>({session:row.session,title:row.title,archived:true,current:false,reopen:!!row.policy && [...this.#workers.values()].some(w=>w.lease.create===row.policy && w.lease.route && !this.#owner.archived(w.lease.session)),state:this.#workers.get(row.session)?.worker.state()||'offline'}))});
       }
       if (f.archived || f.cursor)
         return reject('unsupported', 'Координатор пока показывает только подключённые разговоры.');
@@ -201,7 +239,7 @@ export class OwnerRelay {
         next_cursor: null,
         items: f.archived
           ? []
-          : live.filter(session=>!this.#owner.archived(session)).map((session) => {
+          : live.filter(session=>session!==this.#creating?.child && !this.#owner.archived(session)).map((session) => {
               const {worker} = this.#workers.get(session);
               return {
                 session,
@@ -221,8 +259,9 @@ export class OwnerRelay {
       return target.worker.frame(f,(type, fields)=>{
         if(this.#workers.get(f.session)!==target || fields.rid!==f.rid)return false;
         if(type==='error')return reply(type,{...fields,session:f.session});
-        if(type!=='archive.ready' || target.lease.route?.branch!==branch || target.lease.route?.executor!==executor || !this.#owner.archive(expected,target.lease,target.worker.title))return reject('busy','Архивация не подтверждена: проверьте выбор, ход и доставку.');
+        if(type!=='archive.ready' || target.lease.route?.branch!==branch || target.lease.route?.executor!==executor || !this.#owner.archive(expected,target.lease,target.worker.title,fields.resumeProfile===target.lease.create ? fields.resumeProfile : null))return reject('busy','Архивация не подтверждена: проверьте выбор, ход и доставку.');
         this.#selectionEpoch++;this.#announce(f.rid);
+        if(fields.resumeProfile)target.worker.frame({type:'managed.archived',session:f.session,rid:f.rid},()=>false);
         return this.#onFrame({type:'sessions.list'}, reply);
       });
     }

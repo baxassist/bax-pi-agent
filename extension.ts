@@ -3,6 +3,8 @@ import {unlink} from 'node:fs/promises';
 import {dirname, join} from 'node:path';
 import {projectLive} from './project-commands.js';
 import {ProjectWindow} from './project-window.js';
+import {ManagedWindows} from './managed-windows.js';
+import {ticket,windowProfile,fingerprint} from './managed-admission.js';
 import {renameNative} from './native-name.js';
 import {OwnerReader} from './owner-reader.js';
 import {getAgentDir, type ExtensionAPI, type ExtensionContext} from '@earendil-works/pi-coding-agent';
@@ -47,6 +49,9 @@ export default function (pi: ExtensionAPI) {
     file = '',
     link: Relay | undefined;
   let reader: OwnerReader | undefined, project: ProjectWindow | undefined;
+  let factory: ManagedWindows | undefined, managed: {source:string;executor:string;feed:string;gates:boolean;profile:string} | undefined;
+  let managedProof: string | undefined;
+  const entryPath=()=>pi.getCommands().find(cmd=>cmd.name==='bax-connect' && cmd.source==='extension')?.sourceInfo?.path ?? '';
   const connected = () => !!(link?.send || reader?.online || project?.online);
   let compacting = false,
     gates = false,
@@ -777,6 +782,7 @@ export default function (pi: ExtensionAPI) {
     invalidateBranch();
     void power?.close();
     power = undefined;
+    factory?.stop();factory=undefined;
     project?.stop();
     project = undefined;
     reader?.stop();
@@ -798,7 +804,12 @@ export default function (pi: ExtensionAPI) {
       const entry = pi.getCommands().find((cmd) => cmd.name === 'bax-connect' && cmd.source === 'extension')
         ?.sourceInfo?.path;
       if (config.mode === 'project') {
+        const source=managed?.source ?? session, bound=identity;
+        factory=new ManagedWindows(pi,ctx,entry ?? '',getAgentDir(),file,config,()=>gates,()=>project?.executor(),()=>identity===bound,source);
         project = new ProjectWindow(pi, ctx, dirname(file), file, config, entry ?? '', manifest.version, {
+          creationEnabled:()=>factory?.enabled(),
+          expectedExecutor:managed?.executor,
+          launchProof:managedProof,
           afterHistory: () => {
             card(true);
             if (project?.verified) {
@@ -815,10 +826,24 @@ export default function (pi: ExtensionAPI) {
                 delivery: 'rejected',
                 message: 'Исполнитель не подтверждён.',
               });
+            if(f.type==='managed.archived'){
+              if(managed && f.session===session && ctx.isIdle() && !ctx.hasPendingMessages() && !questions.size && !approval && !pending.size)ctx.shutdown();
+              return;
+            }
+            if (['managed.prepare','managed.release','managed.abort'].includes(f.type)) {
+              const local=factory;
+              if(!local || !project?.online || f.session!==session || !uuid.test(f.child) || !uuid.test(f.rid))throw Error('Нет локального запуска.');
+              if(f.type==='managed.prepare')return reply('managed.result',{rid:f.rid,child:f.child,proof:await local.prepare(f)});
+              if(f.type==='managed.release')await local.release(f);
+              if(f.type==='managed.abort' && local.pending?.rid===f.rid && local.pending.session===f.child)local.stop();
+              return reply('managed.result',{rid:f.rid,child:f.child});
+            }
             if (f.type === 'session.close') {
               if (!project?.online || f.session !== session || !ctx.isIdle() || ctx.hasPendingMessages() || runId || approval || questions.size || pending.size || publications.size || changingModel || compacting)
                 return reply('error',{session:f.session,rid:f.rid,operation:f.type,code:'busy',delivery:'rejected',message:'Разговор работает или ждёт подтверждения.'});
-              return reply('archive.ready',{rid:f.rid});
+              const resumeProfile=await factory?.resumeProfile(managed?.feed ?? '');
+              if(f.session!==session || !ctx.isIdle() || ctx.hasPendingMessages() || runId || approval || questions.size || pending.size || publications.size || changingModel || compacting)throw Error('Разговор изменился.');
+              return reply('archive.ready',{rid:f.rid,resumeProfile});
             }
             if (f.type === 'session.rename') {
               if (!project?.online || f.session !== session || !renameNative(pi, ctx.sessionManager, f.session, f.title))
@@ -925,6 +950,19 @@ export default function (pi: ExtensionAPI) {
     updater.restore(c);
     if (!c.hasUI) return;
     file = await bindingFile(getAgentDir(), c.cwd, session);
+    managed=undefined;managedProof=undefined;
+    const nonce=process.env.BAX_PI_MANAGED_NONCE;delete process.env.BAX_PI_MANAGED_NONCE;
+    try {
+      const boot=await ticket(getAgentDir(),c.cwd,session,nonce);
+      if(boot){
+        const p=await windowProfile(pi,c,entryPath(),getAgentDir(),boot.data.gates,boot.config);
+        const prior=await binding(file);
+        if((prior && (!boot.resumed || prior.mode!=='project' || prior.secret!==boot.config.secret)) || (boot.resumed && c.sessionManager.getSessionFile()!==boot.data.path) || boot.data.profile!==fingerprint(boot.config,p) || boot.data.executor!==p.executor)throw Error();
+        managed=boot.data;managedProof=nonce?createHash('sha256').update(nonce).digest('hex'):undefined;gates=boot.data.gates;
+        connect(boot.config);return;
+      }
+      if(nonce)throw Error();
+    } catch { c.ui.notify('Параметры управляемого окна изменились. Бакс не подключён.','error');if(nonce)c.shutdown();return; }
     const v = await binding(file);
     if (v) connect(v);
   });
@@ -933,12 +971,25 @@ export default function (pi: ExtensionAPI) {
     invalidateBranch();
     approval?.finish(false);
     restore();
+    if(managed?.gates)gates=true;
     cursor = branch().length;
     project?.moved();
     if (link?.send) selection();
   });
   pi.on('before_agent_start', (e) => {
     instructionSources(e.systemPromptOptions);
+    if(managed?.feed)return {systemPrompt:e.systemPrompt+'\n\n'+managed.feed};
+  });
+  pi.registerCommand('bax-window-launch',{
+    description:'Разрешить (on) или запретить (off) новые независимые окна этого проекта с телефона',
+    async handler(args,c){
+      const f=factory,p=project,mode=args.trim();
+      if(!f || !p || managed || !c.hasUI || !['on','off'].includes(mode))return c.ui.notify('В исходном проектном окне используйте /bax-window-launch on или off.','warning');
+      if(mode==='on' && (!(await p.executor()) || !(await c.ui.confirm('Разрешить новые процессы pi для проекта?', 'Бакс сможет создавать самостоятельные разговоры в этой папке с проверенными настройками этого окна. Выключить: /bax-window-launch off.'))))return;
+      if(f!==factory || p!==project)return;
+      try{await f.grant(mode==='on');p.changed();c.ui.notify(mode==='on'?'Создание окон разрешено для проверенной конфигурации.':'Новые запуски запрещены.','info');}
+      catch{c.ui.notify('Нельзя подтвердить идентичную конфигурацию запуска. Разрешение не выдано.','warning');}
+    }
   });
   let pairingInput = false;
   pi.on('input', async (event, c) => {
