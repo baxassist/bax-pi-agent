@@ -1206,7 +1206,7 @@ import { Type as Type2 } from "typebox";
 // package.json
 var package_default = {
   name: "bax-pi-agent",
-  version: "0.1.5",
+  version: "0.1.6",
   description: "Connect an open pi conversation to Бакс",
   type: "module",
   license: "Apache-2.0",
@@ -1529,7 +1529,7 @@ var SessionView = class {
 
 // updates.ts
 import { execFile as execFile2, spawn as spawn3 } from "node:child_process";
-import { mkdtemp as mkdtemp2, open as open3, readFile as readFile2, realpath as realpath3, rm, unlink, writeFile as writeFile3 } from "node:fs/promises";
+import { mkdir as mkdir4, mkdtemp as mkdtemp2, open as open3, readFile as readFile2, realpath as realpath3, rm, rmdir, unlink, writeFile as writeFile3 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { createInterface as createInterface2 } from "node:readline";
 import { once } from "node:events";
@@ -1652,6 +1652,11 @@ async function install(pi, ctx, loaded) {
     const latest = (await git2(root, "ls-remote", "--exit-code", "origin", "HEAD")).split(/\s/)[0];
     check(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(latest), "Git не подтвердил доступную версию.");
     if (head !== latest) {
+      const branch = await git2(root, "symbolic-ref", "-q", "HEAD");
+      check(
+        branch !== `refs/heads/bax-recovery/${latest}`,
+        "Эта ревизия уже не загрузилась в основном разговоре. Дождитесь следующей версии."
+      );
       await git2(root, "fetch", "--no-tags", "origin", latest);
       try {
         await git2(root, "merge-base", "--is-ancestor", head, latest);
@@ -1664,7 +1669,38 @@ async function install(pi, ctx, loaded) {
         await git2(root, "rev-parse", "HEAD") === head && !await git2(root, "status", "--porcelain"),
         "Установленная копия изменилась во время проверки. Обновление отменено."
       );
-      await manager.update(meta.source);
+      const folder = join5(root, ".git", "bax-update-recovery");
+      const self = JSON.parse(await git2(root, "show", head + ":package.json"));
+      check(
+        self.version === loaded,
+        "Работающий плагин отличается от пакета на диске. Обновление не начато."
+      );
+      const helper = await git2(root, "show", head + ":recover.mjs");
+      try {
+        await mkdir4(folder, { mode: 448 });
+      } catch {
+        throw new UpdateError(
+          "Предыдущее обновление не подтверждено или каталог восстановления недоступен. Пакет не изменён."
+        );
+      }
+      await writeFile3(join5(folder, "recover.mjs"), helper + "\n", { flag: "wx", mode: 384 });
+      await writeFile3(
+        join5(folder, "revisions.json"),
+        JSON.stringify({ before: head, target: latest, branch }),
+        { flag: "wx", mode: 384 }
+      );
+      ctx.ui.notify(
+        `Если новая версия не загрузится в этом разговоре, сохранён инструмент возврата: ${join5(folder, "recover.mjs")}.`,
+        "info"
+      );
+      try {
+        await manager.update(meta.source);
+      } finally {
+        if (await git2(root, "rev-parse", "HEAD") === head && !await git2(root, "status", "--porcelain")) {
+          for (const f of ["revisions.json", "recover.mjs"]) await unlink(join5(folder, f));
+          await rmdir(folder);
+        }
+      }
     }
     check(
       await git2(root, "rev-parse", "HEAD") === latest,
@@ -1675,10 +1711,25 @@ async function install(pi, ctx, loaded) {
       disk.name === "bax-pi-agent" && /^\d+\.\d+\.\d+$/.test(disk.version),
       "Не удалось проверить версию пакета на диске."
     );
-    return disk.version;
+    return { version: disk.version, commit: latest };
   } finally {
     await lock.close();
     await unlink(lockPath);
+  }
+}
+async function clearRecovery(pi, commit) {
+  const meta = pi.getCommands().find((c) => c.name === "bax-update" && c.source === "extension")?.sourceInfo;
+  if (!meta || meta.origin !== "package" || !official.test(meta.source)) return;
+  const root = await realpath3(join5(meta.path, "..")), gitDir = join5(root, ".git"), folder = join5(gitDir, "bax-update-recovery");
+  const lock = await open3(join5(gitDir, "bax-update.lock"), "wx", 384);
+  try {
+    if (await realpath3(folder) !== folder || await git2(root, "rev-parse", "HEAD") !== commit) return;
+    if (JSON.parse(await readFile2(join5(folder, "revisions.json"), "utf8")).target !== commit) return;
+    for (const f of ["revisions.json", "recover.mjs"]) await unlink(join5(folder, f));
+    await rmdir(folder);
+  } finally {
+    await lock.close();
+    await unlink(join5(gitDir, "bax-update.lock"));
   }
 }
 function updates(pi, loaded, options) {
@@ -1761,7 +1812,7 @@ function updates(pi, loaded, options) {
           "Связь изменилась. Применение не подтверждено."
         );
         requested = false;
-        if (target === loaded) {
+        if (target.version === loaded) {
           target = void 0;
           notice(ctx, `Бакс ${loaded} уже актуален и на связи.`);
           return;
@@ -1769,11 +1820,12 @@ function updates(pi, loaded, options) {
         const receipt = {
           agent: identity.agent,
           install_id: identity.install_id,
-          target,
+          target: target.version,
+          commit: target.commit,
           session: ctx.sessionManager.getSessionId()
         };
         pi.appendEntry(checkpoint, receipt);
-        ctx.ui.notify(`Бакс ${target} установлен. Ждём загрузки и подключения.`, "info");
+        ctx.ui.notify(`Бакс ${target.version} установлен. Ждём загрузки и подключения.`, "info");
         await ctx.reload();
         return;
       } catch (error) {
@@ -1809,9 +1861,11 @@ function updates(pi, loaded, options) {
       const r = awaiting, binding2 = options.binding();
       awaiting = void 0;
       pi.appendEntry(checkpoint, null);
-      if (binding2?.agent === r.agent && binding2.install_id === r.install_id && ctx.sessionManager.getSessionId() === r.session && loaded === r.target)
+      if (binding2?.agent === r.agent && binding2.install_id === r.install_id && ctx.sessionManager.getSessionId() === r.session && loaded === r.target) {
         notice(ctx, `Бакс обновлён до ${loaded} и на связи. Разговор прежний: ${r.session}.`);
-      else notice(ctx, "Новая версия или привязка отличается от ожидаемой. Обновление не подтверждено.");
+        if (r.commit) void clearRecovery(pi, r.commit).catch(() => {
+        });
+      } else notice(ctx, "Новая версия или привязка отличается от ожидаемой. Обновление не подтверждено.");
     }
   };
 }

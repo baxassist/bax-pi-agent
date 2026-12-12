@@ -54,6 +54,7 @@ for (const [projectLocal, coordinated] of [
       for (const name of [
         'extension.ts',
         'updates.ts',
+        'recover.mjs',
         'registration.js',
         'owner-reader.js',
         'project-window.js',
@@ -200,12 +201,20 @@ for (const [projectLocal, coordinated] of [
           },
         })
       );
+      // RPC has no interactive /reload. This independent host command uses the
+      // same native ctx.reload(), even if the package has failed to load.
+      const reloadCommand = join(root, 'local-reload.ts');
+      await writeFile(
+        reloadCommand,
+        "export default pi=>{pi.registerCommand('fixture-local-reload',{handler:async(_,ctx)=>{await ctx.reload();}});pi.on('session_start',(e,c)=>c.ui.notify('fixture:runtime-start','info'));};"
+      );
       const child = spawn(
         'pi',
         [
           '--agent-dir',
           config,
           ...(projectLocal ? ['--approve'] : []),
+          ...(coordinated ? ['-e', reloadCommand] : []),
           '--session-id',
           session,
           '--mode',
@@ -223,8 +232,10 @@ for (const [projectLocal, coordinated] of [
       child.stderr.resume();
       const rpc = (message) => child.stdin.write(JSON.stringify({type: 'prompt', message}) + '\n');
       let inputs = 0;
+      const responses = new Map();
       createInterface({input: child.stdout}).on('line', (line) => {
         const e = JSON.parse(line);
+        if (e.type === 'response' && e.id) responses.set(e.id, e);
         if (e.type !== 'extension_ui_request') return;
         if (e.method === 'notify') notices.push(e.message);
         if (e.method === 'input') {
@@ -368,5 +379,82 @@ for (const [projectLocal, coordinated] of [
       rpc('/bax-update');
       await wait(() => notice('Не удалось проверить'), 'offline failure');
       assert.equal(frames.filter((f) => f.type === 'hello').length, hellos.length);
+      if (coordinated) {
+        await rename(upstream + '-offline', upstream);
+        await publish('8.0.4');
+        const entry = join(upstream, 'bax-extension.ts');
+        await writeFile(
+          entry,
+          `if(process.env.PI_UPDATE_FIXTURE)throw Error('fixture-main-load');\n` +
+            (await readFile(entry, 'utf8'))
+        );
+        await git('add', '.');
+        await git(
+          '-c',
+          'user.email=test@example.invalid',
+          '-c',
+          'user.name=Test',
+          'commit',
+          '-qm',
+          'loads in probe only'
+        );
+        const broken = (await git('rev-parse', 'HEAD')).stdout.trim(),
+          starts = notices.filter((n) => n === 'fixture:runtime-start').length;
+        rpc('/bax-update');
+        await wait(() => notices.some((n) => n.includes('8.0.4 установлен. Ждём')), 'passed isolated probe');
+        await wait(
+          () => peer.readyState === 3 && notices.filter((n) => n === 'fixture:runtime-start').length > starts,
+          'new host runtime started without the failed package'
+        );
+        const id = randomUUID();
+        child.stdin.write(JSON.stringify({type: 'get_commands', id}) + '\n');
+        await wait(() => responses.has(id), 'main commands readback');
+        assert(!responses.get(id).data.commands.some((c) => c.name === 'bax-status'));
+        const recovery = join(checkout, '.git', 'bax-update-recovery', 'recover.mjs');
+        const restore = () => exec(process.execPath, [recovery, '--restore'], {env, cwd: project});
+        const local = join(checkout, 'unrelated-local-edit');
+        await writeFile(local, 'preserve me');
+        await assert.rejects(restore());
+        assert.equal(await readFile(local, 'utf8'), 'preserve me');
+        assert.equal((await exec('git', ['-C', checkout, 'rev-parse', 'HEAD'], {env})).stdout.trim(), broken);
+        await rm(local);
+        await restore();
+        assert.equal(
+          (await exec('git', ['-C', checkout, 'rev-parse', 'HEAD'], {env})).stdout.trim(),
+          workingHead
+        );
+        assert.equal(
+          (await exec('git', ['-C', checkout, 'rev-parse', 'refs/heads/main'], {env})).stdout.trim(),
+          broken
+        );
+        rpc('/fixture-local-reload');
+        await wait(
+          () =>
+            frames.filter((f) => f.type === 'hello').length > hellos.length &&
+            notice('Обновление не подтверждено.'),
+          'restored A handler ready'
+        );
+        const restored = frames.filter((f) => f.type === 'hello').at(-1);
+        assert.equal(restored.agent_version, '8.0.2');
+        assert.equal(restored.session_id, session);
+        assert.equal(restored.install_id, hellos[0].install_id);
+        assert.equal(inputs, 1);
+        assert.equal(calls, 2);
+        assert(!notices.some((n) => n.includes('обновлён до 8.0.4')));
+        rpc('/bax-update');
+        await wait(() => notice('Эта ревизия уже не загрузилась'), 'no retry of failed candidate');
+        const next = randomUUID();
+        peer.send(JSON.stringify({v: 1, type: 'run', session, rid: next, text: '/bax-next После возврата'}));
+        await wait(
+          () => frames.some((f) => f.type === 'run.received' && f.rid === next),
+          'old window can receive new task'
+        );
+        await wait(() => calls === 3, 'new task called model once');
+        await publish('8.0.5');
+        rpc('/bax-update');
+        await wait(() => notice('Бакс обновлён до 8.0.5'), 'normal update after recovery');
+        assert.equal(inputs, 1);
+        assert.equal(calls, 3);
+      }
     }
   );
