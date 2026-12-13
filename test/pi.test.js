@@ -202,6 +202,23 @@ test(
         }
       });
     });
+    const boundary = join(cwd, 'boundary.mjs');
+    const entered = join(cwd, 'boundary-entered'), release = join(cwd, 'boundary-release');
+    await writeFile(boundary, `import {stat, writeFile} from 'node:fs/promises';
+      import {setTimeout as delay} from 'node:timers/promises';
+      export default (pi) => {
+        let once = false;
+        pi.on('agent_end', async () => {
+          if (once) return;
+          once = true;
+          await writeFile(${JSON.stringify(entered)}, '');
+          for (let i=0; i<250; i++) {
+            if (await stat(${JSON.stringify(release)}).catch(() => null)) return;
+            await delay(20);
+          }
+          throw Error('Test did not release agent_end');
+        });
+      };`);
     const launch = (resume) =>
       spawn(
         'pi',
@@ -217,7 +234,7 @@ test(
           '--no-skills',
           '-e',
           fileURLToPath(new URL('../', import.meta.url)),
-          ...(resume ? [] : ['--model', 'fixture/fixture']),
+          ...(resume ? [] : ['--model', 'fixture/fixture', '-e', boundary]),
         ],
         {cwd, env: {PATH: process.env.PATH, HOME: root, TERM: 'dumb'}, stdio: ['pipe', 'pipe', 'pipe']}
       );
@@ -269,8 +286,28 @@ test(
     assert.equal((await wait((f) => f.type === 'error')).delivery, 'rejected');
     send('run', {rid, session, text: 'Test request'});
     await wait((f) => f.type === 'run.received' && f.rid === rid);
-    await wait((f) => f.type === 'done');
-    assert.equal(requests.length, 1);
+    for (let i = 0; i < 150 && !(await stat(entered).catch(() => null)); i++) await delay(20);
+    await stat(entered);
+    const followups = [randomUUID(), randomUUID()];
+    const texts = ['Сообщение на границе', 'Ответ с цитатой:\n> Ответ стенда\n\nПродолжим'];
+    for (const [i, id] of followups.entries()) send('run', {rid: id, session, text: texts[i]});
+    for (const id of followups) {
+      const disposition = await wait((f) => f.rid === id && ['run.queued', 'error', 'run.received'].includes(f.type));
+      assert.equal(disposition.type, 'run.queued', 'settling is a queue, not a validation error or a native receipt');
+    }
+    const replayStart = received.length;
+    send('run', {rid: followups[0], session, text: texts[0]});
+    await wait((f, index) => index >= replayStart && f.rid === followups[0] && f.type === 'run.queued');
+    const subscribeStart = received.length;
+    send('subscribe', {rid: 'while-queued'});
+    await wait((f) => f.type === 'history.done' && f.history_rid === 'while-queued');
+    assert.deepEqual(received.slice(subscribeStart).filter((f) => f.type === 'run.queued').map((f) => f.rid), followups);
+    assert.equal(requests.length, 1, 'a queued receipt does not claim that pi ran the message');
+    await writeFile(release, '');
+    for (const id of followups) await wait((f) => f.type === 'run.received' && f.rid === id);
+    await wait((f) => f.type === 'done' && received.filter((x) => x.type === 'done').length === 3);
+    assert.equal(requests.length, 3);
+    assert.ok(!received.some((f) => followups.includes(f.rid) && f.type === 'error'));
     assert.ok(JSON.stringify(requests[0].messages).includes('Test request'));
     const final = await wait((f) => f.type === 'message' && f.kind === 'assistant');
     assert.equal(final.text, 'Ответ стенда');
@@ -280,13 +317,12 @@ test(
     await wait((f) => f.type === 'history.done' && f.history_rid === 'history');
     assert.deepEqual(
       received.filter((f) => f.history_rid === 'history' && f.type === 'message').map((f) => f.text),
-      ['Test request', 'Ответ стенда']
+      ['Test request', 'Ответ стенда', texts[0], 'Ответ стенда', texts[1], 'Ответ стенда']
     );
-    assert.equal(requests.length, 1);
+    assert.equal(requests.length, 3);
+    const reconnectStart = received.length;
     peer.terminate();
-    await wait(
-      (f) => f.type === 'session.changed' && received.filter((x) => x.type === 'session.changed').length >= 3
-    );
+    await wait((f, index) => index >= reconnectStart && f.type === 'session.changed');
     send('model.get', {session, rid: 'm'});
     const model = await wait((f) => f.type === 'model.settings');
     assert.equal(model.model, 'fixture/fixture');
@@ -300,7 +336,7 @@ test(
     const status = await wait((f) => f.type === 'voice.status' && f.rid === 'lookup');
     assert.equal(status.status, 'completed');
     assert.equal(status.turn_id, accepted.turn_id);
-    assert.equal(requests.length, 2);
+    assert.equal(requests.length, 4);
     send('voice.status', {session, rid: 'other', client_id: randomUUID(), turn_id: accepted.turn_id});
     assert.equal((await wait((f) => f.rid === 'other')).status, 'unknown');
     nextTool = {name: 'bax_ask', arguments: JSON.stringify({text: 'Когда?', options: ['Сейчас', 'Завтра']})};

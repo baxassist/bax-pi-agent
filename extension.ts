@@ -326,6 +326,39 @@ export default function (pi: ExtensionAPI) {
       if (!corrections.size) break;
     }
   }
+  function queued(m: Mail) {
+    if (!m.client && !m.answer) send('run.queued', {rid: m.rid, traceparent: m.trace});
+  }
+  let laterWake: ReturnType<typeof setTimeout> | undefined;
+  function wakeLater() {
+    if (laterWake || !later.size) return;
+    // Only an already admitted, not-yet-handed-off item can be drained. This
+    // also wakes it if pi's startup failed before emitting agent_settled.
+    laterWake = setTimeout(() => {
+      laterWake = undefined;
+      drainLater();
+      wakeLater();
+    }, 250).unref();
+  }
+  function drainLater() {
+    if (!ctx.isIdle() || runId || changingModel || compacting) return;
+    for (const next of later.values()) {
+      later.delete(next.rid);
+      if (next.model !== modelID(ctx.model)) {
+        discard(next, 'Модель изменилась. Сообщение не отправлено.');
+        continue;
+      }
+      try {
+        queue(next.rid, next.content, details(next));
+        break;
+      } catch {
+        pending.delete(next.rid);
+        intents.delete(next.rid);
+        send('error', {operation: 'run', rid: next.rid, code: 'delivery_uncertain', delivery: 'unknown',
+          message: 'Не удалось проверить доставку в pi. Повтор не запущен.'});
+      }
+    }
+  }
   function closeRun() {
     reconcile();
     for (const m of corrections.values()) discard(m);
@@ -382,6 +415,7 @@ export default function (pi: ExtensionAPI) {
       if (f.type === 'subscribe') {
         cursor = entries.length;
         card(true);
+        for (const m of [...later.values(), ...corrections.values()]) queued(m);
       }
       respond('history.done', {history_rid: f.rid, view: snapshot(true)});
       return;
@@ -418,6 +452,8 @@ export default function (pi: ExtensionAPI) {
           reject('С тем же идентификатором уже отправлены другие данные.', 'idempotency_conflict');
         if (pending.has(f.rid)) {
           if (intents.get(f.rid) !== digest) return conflict();
+          const waiting = later.get(f.rid) ?? corrections.get(f.rid);
+          if (waiting) queued(waiting);
           return;
         }
         const journal = ctx.sessionManager.getEntries().reverse();
@@ -470,8 +506,8 @@ export default function (pi: ExtensionAPI) {
         const size =
           Buffer.byteLength(f.text) +
           (f.attachments ?? []).reduce((sum: number, a: {data: string}) => sum + a.data.length, 0);
-        if (changingModel || compacting || (!target && (!ctx.isIdle() || pending.size)))
-          return reject('Ход меняется. Проверьте состояние разговора.');
+        if (changingModel || compacting || (f.voice_job_id && !target && !ctx.isIdle()))
+          return reject('pi заканчивает операцию. Сообщение не отправлено.', 'turn_transition');
         if (f.voice_job_id) {
           try {
             if (!voice.admit(f)) return;
@@ -506,17 +542,22 @@ export default function (pi: ExtensionAPI) {
             size,
           };
           if (
-            target !== runId ||
+            (target && target !== runId) ||
             epoch !== branchEpoch ||
             model !== modelID(ctx.model) ||
-            (!target && !ctx.isIdle())
+            changingModel || compacting ||
+            (mail.client && !target && !ctx.isIdle())
           )
             return discard(mail);
-          if (target && !canHold(size))
-            return discard(mail, 'Очередь вложений заполнена. Сообщение не доставлено.');
-          if (target) {
-            (next ? later : corrections).set(mail.rid, mail);
+          if (target || !ctx.isIdle() || runId || later.size) {
+            if (!canHold(size)) return discard(mail, 'Очередь вложений заполнена. Сообщение не отправлено.');
+            // No active target at admission: this is a new task, not a late correction.
+            // pi starts it on the first safe boundary of the same session and model.
+            const separate = next || !target;
+            (separate ? later : corrections).set(mail.rid, mail);
+            queued(mail);
             pushView();
+            if (separate) wakeLater();
           } else queue(mail.rid, ready, details(mail));
         } catch {
           pending.delete(f.rid);
@@ -732,6 +773,8 @@ export default function (pi: ExtensionAPI) {
     closeRun();
     for (const m of later.values()) discard(m);
     later.clear();
+    clearTimeout(laterWake);
+    laterWake = undefined;
   }
   function stop() {
     invalidateBranch();
@@ -769,6 +812,7 @@ export default function (pi: ExtensionAPI) {
         },
         async ready() {
           selection();
+          for (const m of [...later.values(), ...corrections.values()]) queued(m);
           if (ctx.isIdle() && pendingChoice())
             send('model.settings', modelSettings(undefined, await applyChoice()));
           updater.ready(ctx);
@@ -1058,15 +1102,7 @@ export default function (pi: ExtensionAPI) {
     send('status', {state: 'ready'});
     stats();
     if (pendingChoice()) send('model.settings', modelSettings(undefined, await applyChoice()));
-    for (const next of later.values()) {
-      later.delete(next.rid);
-      if (next.model !== modelID(ctx.model)) {
-        discard(next, 'Модель изменилась. Отдельная задача не запущена.');
-        continue;
-      }
-      queue(next.rid, next.content, details(next));
-      break;
-    }
+    drainLater();
     updater.schedule(ctx);
   });
   pi.on('model_select', stats);
