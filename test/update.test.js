@@ -56,6 +56,7 @@ for (const [projectLocal, coordinated] of [
         'updates.ts',
         'recover.mjs',
         'registration.js',
+        'model-catalog.js',
         'owner-reader.js',
         'project-window.js',
         'project-commands.js',

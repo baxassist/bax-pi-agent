@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp, mkdir, writeFile, rm, stat} from 'node:fs/promises';
+import {mkdtemp, mkdir, readFile, writeFile, rm, stat} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -323,9 +323,16 @@ test(
     const reconnectStart = received.length;
     peer.terminate();
     await wait((f, index) => index >= reconnectStart && f.type === 'session.changed');
+    const modelConfig = join(config, 'models.json');
+    const updatedModels = JSON.parse(await readFile(modelConfig, 'utf8'));
+    updatedModels.providers.fixture.models.push({id: 'new-between-opens', name: 'Updated model', reasoning: false});
+    await writeFile(modelConfig, JSON.stringify(updatedModels));
     send('model.get', {session, rid: 'm'});
-    const model = await wait((f) => f.type === 'model.settings');
+    const model = await wait((f) => f.type === 'model.settings' && f.rid === 'm');
     assert.equal(model.model, 'fixture/fixture');
+    assert.ok(model.models.some((m) => m.model === 'fixture/new-between-opens'),
+      'opening the model list must not reuse the original pi catalog');
+    assert.equal(model.catalog_notice, undefined);
     const voice = randomUUID(),
       client = randomUUID();
     send('run', {session, rid: voice, client_id: client, voice_job_id: voice, text: 'Voice fixture'});

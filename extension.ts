@@ -45,6 +45,7 @@ import {files} from './project.js';
 import {PowerGuard} from './power.js';
 import {outputPictures} from './pictures.js';
 import {SessionView} from './view.js';
+import {catalogReader} from './model-catalog.js';
 import {updates} from './updates';
 
 type Reply = (type: string, fields: Record<string, unknown>) => unknown;
@@ -173,6 +174,7 @@ export default function (pi: ExtensionAPI) {
       ? p
       : undefined;
   }
+  const freshModelCatalog = catalogReader(() => ctx.modelRegistry);
   function modelSettings(rid?: string, error?: string) {
     const p = pendingChoice();
     return {
@@ -732,6 +734,10 @@ export default function (pi: ExtensionAPI) {
         return;
       case 'model.get':
       case 'model.set': {
+        if (f.type === 'model.get') {
+          const catalog_notice = await freshModelCatalog();
+          return respond('model.settings', {...modelSettings(f.rid), catalog_notice});
+        }
         let error: string | undefined;
         if (f.type === 'model.set') {
           const m = models().find((m) => modelID(m) === f.model);
