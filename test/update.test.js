@@ -50,6 +50,7 @@ for (const projectLocal of [false, true])
         'extension.ts',
         'updates.ts',
         'registration.js',
+        'model-catalog.js',
         'relay.js',
         'voice.js',
         'conversation.js',

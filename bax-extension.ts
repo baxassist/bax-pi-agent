@@ -10,7 +10,7 @@ import { Type as Type2 } from "typebox";
 // package.json
 var package_default = {
   name: "bax-pi-agent",
-  version: "0.1.10",
+  version: "0.1.11",
   description: "Connect an open pi conversation to Бакс",
   type: "module",
   license: "Apache-2.0",
@@ -660,6 +660,24 @@ var SessionView = class {
   }
 };
 
+// model-catalog.js
+var stale = "Не удалось обновить каталог pi. Показан последний доступный список.";
+function catalogReader(registry, timeoutMS = 7e3) {
+  let active;
+  return () => {
+    if (!active) {
+      const signal = AbortSignal.timeout(timeoutMS);
+      const timeout = new Promise((resolve2) => signal.addEventListener("abort", () => resolve2(stale), { once: true }));
+      const refresh = Promise.resolve().then(() => registry().refresh({ signal })).then((r) => r?.aborted || r?.errors?.size || signal.aborted ? stale : void 0).catch(() => stale);
+      active = Promise.race([refresh, timeout]);
+      void refresh.then(() => {
+        active = void 0;
+      });
+    }
+    return active;
+  };
+}
+
 // updates.ts
 import { execFile as execFile2, spawn as spawn2 } from "node:child_process";
 import { mkdtemp as mkdtemp2, open, readFile as readFile2, realpath as realpath2, rm, unlink, writeFile as writeFile3 } from "node:fs/promises";
@@ -999,6 +1017,7 @@ function extension_default(pi) {
     const p = e?.type === "custom" ? e.data : void 0;
     return p && p.agent === identity?.agent && p.install_id === identity.install_id && p.session === session ? p : void 0;
   }
+  const freshModelCatalog = catalogReader(() => ctx.modelRegistry);
   function modelSettings(rid, error) {
     const p = pendingChoice();
     return {
@@ -1478,6 +1497,10 @@ function extension_default(pi) {
         return;
       case "model.get":
       case "model.set": {
+        if (f.type === "model.get") {
+          const catalog_notice = await freshModelCatalog();
+          return respond("model.settings", { ...modelSettings(f.rid), catalog_notice });
+        }
         let error;
         if (f.type === "model.set") {
           const m = models().find((m2) => modelID(m2) === f.model);
