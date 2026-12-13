@@ -90,12 +90,21 @@ test('one HMAC relay for two workers: switch busy A to B, late frames do not lea
     ['A', 'B']
   );
   send('run', {session: 'A', rid: 'taskA', text: 'only A'});
+  assert.equal((await response('run.queued', 'taskA')).session, 'A');
   await wait(() => wakes.length === 1);
+  send('subscribe', {session: 'A'});
+  await wait(() => frames.filter((f) => f.type === 'run.queued' && f.rid === 'taskA').length === 2);
+  assert(!frames.some((f) => f.type === 'run.received' && f.rid === 'taskA'));
+  lateReply = undefined;
   send('history', {session: 'A', rid: 'readA'});
   await wait(() => lateReply);
   send('session.select', {session: 'B', expected_session: 'A', rid: 'selectB'});
   assert.equal((await response('session.changed', 'selectB')).session, 'B');
   assert.equal(lateReply('message', {text: 'late A'}), false);
+  lateReply = undefined;
+  send('subscribe', {session: 'B'});
+  await wait(() => lateReply);
+  assert(!frames.some((f) => f.type === 'run.queued' && f.session === 'B' && f.rid === 'taskA'));
   assert.equal(b.claim('next'), null);
   send('run', {session: 'A', rid: 'stale', text: 'do not retarget'});
   assert.equal((await response('error', 'stale')).code, 'stale_selection');

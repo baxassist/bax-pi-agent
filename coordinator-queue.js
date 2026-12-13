@@ -138,6 +138,13 @@ export class CoordinatorQueue {
       return {client: row.client, digest: row.digest, dispatch, ...payload};
     });
   }
+  queuedText({session, branch, executor}) {
+    // Read metadata only; queue payload and voice bindings never reach the chat UI.
+    return this.#db.prepare(`SELECT client FROM delivery LEFT JOIN voice_binding USING(client)
+      WHERE state='queued' AND job IS NULL
+      AND json_extract(route,'$[0]')=? AND json_extract(route,'$[1]')=? AND json_extract(route,'$[2]')=?
+      ORDER BY seq LIMIT 32`).all(session, branch, executor).map(({client}) => client);
+  }
   unconfirmed({session, branch, executor}, after = 0) {
     if (!Number.isSafeInteger(after) || after < 0) throw Error('Invalid reconciliation cursor');
     // Never return text/attachments. Only a native receipt with this digest can settle it.

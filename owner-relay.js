@@ -501,6 +501,9 @@ export class OwnerRelay {
         });
     }
     if (!target) return reject('agent_offline', 'Выбранное окно pi не подключено.');
+    if (f.type === 'subscribe' && !this.#historyOnly) {
+      for (const rid of this.#owner.queuedText(target.lease)) reply('run.queued', {session, rid});
+    }
     if (
       target.worker.nativeTurns &&
       !lookup &&
@@ -528,19 +531,12 @@ export class OwnerRelay {
         return reject('validation_error', 'Не удалось проверить адрес задачи.');
       const state = this.#owner.enqueue(session, intent.kind, intent.payload);
       if (state === 'updating') return reject('updating', 'Идёт обновление. Задача не принята.');
-      if (state === 'queued') {
+      if (state === 'queued' || state === 'bound_elsewhere') {
         if (f.voice_job_id) reply('voice.queued', {session, rid: f.rid, client_id: f.client_id});
-        target.worker.wake();
+        else reply('run.queued', {session, rid: f.rid});
+        if (state === 'queued') target.worker.wake();
         return;
       }
-      if (state === 'bound_elsewhere')
-        return reply('error', {
-          session,
-          rid: f.rid,
-          operation: 'run',
-          code: 'message_queued',
-          message: 'Сообщение остаётся в исходной очереди.',
-        });
       if (state === 'accepted' && f.voice_job_id) return this.#onFrame({...f, type: 'voice.status'}, reply);
       if (state === 'accepted') return reply('run.received', {session, rid: f.rid});
       if (state === 'uncertain')

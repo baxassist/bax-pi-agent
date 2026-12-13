@@ -109,6 +109,10 @@ export class ProjectOwner {
     if (mail?.voiceJob) lease.voiceClaims.add(mail.client);
     return mail && {...mail, address};
   }
+  queuedText(lease) {
+    this.#verify(lease);
+    return lease.route && lease.session === this.#selected ? this.#queue.queuedText(lease.route) : [];
+  }
   unconfirmed(lease, after) {
     this.#verify(lease);
     if (!lease.route) throw Error('Unverified worker');
