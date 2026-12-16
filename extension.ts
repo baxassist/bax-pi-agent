@@ -1,6 +1,6 @@
 import {createHash, randomUUID} from 'node:crypto';
-import {unlink} from 'node:fs/promises';
-import {getAgentDir, type ExtensionAPI, type ExtensionContext} from '@earendil-works/pi-coding-agent';
+import {readdir, stat, unlink, readFile, writeFile} from 'node:fs/promises';
+import {getAgentDir, SessionManager, type ExtensionAPI, type ExtensionContext} from '@earendil-works/pi-coding-agent';
 import {getSupportedThinkingLevels} from '@earendil-works/pi-ai/models';
 import {Type} from 'typebox';
 import manifest from './package.json';
@@ -60,6 +60,11 @@ export default function (pi: ExtensionAPI) {
   const voice = new Voice((type: string, data: unknown) => pi.appendEntry(type, data), send);
   let failed = false;
   let identity: {agent: string; install_id: string} | undefined;
+  type DirectConfig = ReturnType<typeof parseRegistration> & {install_id: string; mode?: string; title?: string; archived?: boolean};
+  let directConfig: DirectConfig | undefined;
+  let remoteSessionAction: {type: 'new' | 'select'; archived: boolean; rid: string; expected_session: string; target?: string; feed_prompt?: string} | undefined;
+  let selectionReceipt: {rid: string; session: string} | undefined;
+  let replacingSession = false;
   const updater = updates(pi, manifest.version, {
     busy: () =>
       changingModel ||
@@ -155,7 +160,7 @@ export default function (pi: ExtensionAPI) {
     const u = ctx.getContextUsage();
     send('stats', {
       model: modelID(ctx.model),
-      effort: pi.getThinkingLevel(),
+      effort: ctx.thinkingLevel ?? 'off',
       context: u && {used: u.tokens, max: u.contextWindow},
     });
   }
@@ -215,6 +220,8 @@ export default function (pi: ExtensionAPI) {
   let power: PowerGuard | undefined;
   const capabilities = () => [
     ...supports,
+    'sessions.list',
+    'session.select', 'session.rename', 'session.close',
     'session.view',
     'power.get',
     ...(power?.supported ? ['power.set'] : []),
@@ -242,10 +249,127 @@ export default function (pi: ExtensionAPI) {
     }
   }
   function selection() {
-    send('caps', {mode: 'project', supports: capabilities(), remember: false, voice_jobs: true});
-    send('session.changed', {title: pi.getSessionName() || 'Разговор pi'});
-    send('status', {state: state()});
-    stats();
+    send('caps', {mode: 'project', supports: capabilities(), window_archive: true, remember: false, voice_jobs: true});
+    const request = selectionReceipt?.session === session ? selectionReceipt : undefined;
+    const acknowledged = send('session.changed', {title: directConfig?.title || 'Разговор pi', ...(request && {rid: request.rid})});
+    if (acknowledged && request) {
+      selectionReceipt = undefined;
+      void unlink(file + '.selection').catch(() => undefined);
+    }
+    // Session replacement invalidates the previous extension context. The new
+    // session is idle by construction; avoid consulting captured SDK accessors here.
+    send('status', {state: reportedState === 'busy' ? 'busy' : 'ready'});
+  }
+  function replacementIsSafe(c: ExtensionContext) {
+    const unresolved = new Set<string>();
+    for (const entry of branch()) {
+      if (entry.type === 'custom') {
+        const data = entry.data as any;
+        if (entry.customType === 'bax.pi.intent' && uuid.test(data?.rid)) unresolved.add(data.rid);
+        if (entry.customType === 'bax.pi.rejected' && uuid.test(data?.rid)) unresolved.delete(data.rid);
+      }
+      if (entry.type === 'custom_message' && entry.customType === task && uuid.test(entry.details?.rid))
+        unresolved.delete(entry.details.rid);
+    }
+    return c.sessionManager.getSessionId() === session && c.isIdle() && !c.hasPendingMessages() &&
+      !runId && !pending.size && !later.size && !corrections.size && !questions.size && !approval &&
+      !compacting && !changingModel && !unresolved.size &&
+      ![...voice.jobs.values()].some((job: any) => ['queued', 'inProgress', 'unknown'].includes(job.status));
+  }
+  function sameBinding(b: any, config: DirectConfig, id: string) {
+    return b && !b.mode && b.session_id === id && b.agent === config.agent &&
+      b.install_id === config.install_id && b.key_id === config.key_id && b.url === config.url;
+  }
+  async function sessionItems(archived: boolean) {
+    const config = directConfig;
+    if (!config || !identity || config.mode) throw Error('Каталог доступен только для текущего прямого подключения pi.');
+    const listed = await SessionManager.list(ctx.cwd, ctx.sessionManager.getSessionDir());
+    const items = [] as Record<string, unknown>[];
+    for (const info of listed) {
+      const targetFile = await bindingFile(getAgentDir(), ctx.cwd, info.id);
+      const bound = await load(targetFile);
+      if (!sameBinding(bound, config, info.id) || (bound.archived === true) !== archived) continue;
+      items.push({
+        session: info.id,
+        title: (bound.title || info.name || (info.messageCount && info.firstMessage) || 'Новый разговор').slice(0, 120),
+        updated_at: Math.floor(info.modified.getTime() / 1000),
+        entries: info.messageCount,
+        current: info.id === session,
+        can_archive: !archived && info.id !== session,
+        state: info.id === session ? state() : 'ready',
+        pending_questions: info.id === session ? questions.size : 0,
+        unconfirmed: 0,
+        archived,
+      });
+    }
+    if (!archived && !items.some((item) => item.session === session)) items.push({
+      session, title: config.title || ctx.sessionManager.getSessionName() || 'Новый разговор', updated_at: Math.floor(Date.now() / 1000),
+      entries: branch().length, current: true, can_archive: false, state: state(), pending_questions: questions.size,
+      unconfirmed: 0, archived: false,
+    });
+    items.sort((a, b) => Number(b.updated_at) - Number(a.updated_at));
+    return items;
+  }
+  async function writeSelectionReceipt(targetFile: string, targetSession: string, rid: string) {
+    await writeFile(targetFile + '.selection', JSON.stringify({session: targetSession, rid}), {flag: 'wx', mode: 0o600});
+  }
+  async function readSelectionReceipt(targetFile: string, targetSession: string) {
+    const path = targetFile + '.selection';
+    let value: any;
+    try { value = JSON.parse(await readFile(path, 'utf8')); }
+    catch (e: any) { if (e.code === 'ENOENT') return undefined; throw Error('Квитанция выбора сессии повреждена.'); }
+    if (value?.session !== targetSession || !uuid.test(value?.rid)) throw Error('Квитанция выбора относится к другой сессии.');
+    return {rid: value.rid, session: targetSession};
+  }
+  async function replaceSession(action: NonNullable<typeof remoteSessionAction>, c: import('@earendil-works/pi-coding-agent').ExtensionCommandContext) {
+    const config = directConfig;
+    if (!config || config.mode || !identity || action.expected_session !== session || !replacementIsSafe(c))
+      throw Error('Разговор или доставка изменились. Новая сессия не создана.');
+    if (action.type === 'new') {
+      const feed = typeof action.feed_prompt === 'string' ? action.feed_prompt : '';
+      if (feed.length > 32000) throw Error('Начальная инструкция агента слишком длинная; новая сессия не создана.');
+      const result = await c.newSession({
+        async setup(manager) {
+          if (feed.trim()) manager.appendCustomEntry('bax.pi.feed-prompt', feed);
+          // pi defers persistence until a user/assistant turn. Reopen the native
+          // file so that the first turn appends rather than attempting wx again.
+          const path = manager.getSessionFile(), header = manager.getHeader();
+          if (!path || !header) throw Error('Для новой сессии нужно сохранение истории pi.');
+          const lines = [header, ...manager.getEntries()].map(entry => JSON.stringify(entry));
+          await writeFile(path, lines.join('\n') + '\n', {flag: 'wx', mode: 0o600});
+          manager.setSessionFile(path);
+        },
+        async withSession(next) {
+          const target = next.sessionManager.getSessionId();
+          const targetFile = await bindingFile(getAgentDir(), next.cwd, target);
+          if (await load(targetFile)) throw Error('Новая сессия уже имеет привязку; переключение остановлено.');
+          await save(getAgentDir(), targetFile, {...config, session_id: target, title: undefined, archived: false});
+          await writeSelectionReceipt(targetFile, target, action.rid);
+          await next.sendUserMessage('/bax-remote-bind', {expandPromptTemplates: true});
+        },
+      });
+      if (result.cancelled) throw Error('pi отменил создание сессии.');
+      return;
+    }
+    const target = action.target;
+    if (!target || target === session || !uuid.test(target)) throw Error('Нужен другой точный ID сессии.');
+    const targetFile = await bindingFile(getAgentDir(), c.cwd, target);
+    const bound = await load(targetFile);
+    if (!sameBinding(bound, config, target) || (bound.archived === true) !== action.archived)
+      throw Error('Эта сессия не подключена к тому же агенту pi.');
+    const path = await SessionManager.findById(c.cwd, target, c.sessionManager.getSessionDir());
+    if (!path) throw Error('Сохранённая сессия pi больше недоступна.');
+    if (!replacementIsSafe(c) || directConfig !== config) throw Error('Разговор занят или изменился.');
+    await writeSelectionReceipt(targetFile, target, action.rid);
+    const result = await c.switchSession(path, {
+      withSession: async (next) => {
+        await next.sendUserMessage('/bax-remote-bind', {expandPromptTemplates: true});
+      },
+    });
+    if (result.cancelled) {
+      await unlink(targetFile + '.selection').catch(() => undefined);
+      throw Error('pi отменил переключение сессии.');
+    }
   }
   function contextHistory(reply: Reply, rid?: string, error?: string) {
     const items = branch()
@@ -376,7 +500,7 @@ export default function (pi: ExtensionAPI) {
       {triggerTurn: true, deliverAs: 'followUp'}
     );
   }
-  async function frame(f: any, reply: any) {
+  async function frame(f: any, reply: any): Promise<any> {
     const respond = (type: string, fields: Record<string, any> = {}) => {
       const sent = reply(type, {session, ...fields});
       if (sent && ['run.received', 'voice.accepted', 'error'].includes(type)) {
@@ -399,12 +523,16 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     if (f.type === 'error') return;
+    const selectCurrent = ['session.select', 'session.rename', 'session.close'].includes(f.type);
+    if (selectCurrent && f.expected_session !== session) return reject('Разговор изменился. Обновите список.');
+    if (replacingSession && ['session.rename','session.close','run','model.set','session.compact'].includes(f.type))
+      return reject('Дождитесь завершения переключения.');
+    const listCurrent = f.type === 'sessions.list' && (!f.session || f.session === session);
     if (
-      (!['subscribe', 'files.list', 'files.read', 'skills.list', 'power.get', 'power.set'].includes(f.type) ||
-        f.session) &&
-      f.session !== session
-    )
-      return reject('Разговор изменился. Откройте его заново.');
+      !selectCurrent && !listCurrent &&
+      ((!['subscribe', 'files.list', 'files.read', 'skills.list', 'power.get', 'power.set'].includes(f.type) || f.session) &&
+        f.session !== session)
+    ) return reject('Разговор изменился. Откройте его заново.');
     if (f.type === 'subscribe' || f.type === 'history') {
       if (f.type === 'subscribe') {
         viewEnabled = true;
@@ -423,6 +551,60 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     switch (f.type) {
+      case 'sessions.list': {
+        if (!directConfig || (f.rid !== undefined && !uuid.test(f.rid))) return reject('Каталог сессий недоступен.');
+        try {
+          const archived = f.archived === true;
+          const rows = await sessionItems(archived);
+          if (f.cursor != null && (typeof f.cursor !== 'string' || !/^\d+$/.test(f.cursor))) return reject('Курсор списка сессий неверен.');
+          const offset = Number(f.cursor ?? 0);
+          if (!Number.isSafeInteger(offset) || offset < 0 || offset > rows.length) return reject('Курсор списка сессий неверен.');
+          const items = rows.slice(offset, offset + 50);
+          respond('sessions', {rid: f.rid, items, archived,
+            next_cursor: offset + items.length < rows.length ? String(offset + items.length) : null,
+            append: offset > 0, selected: session});
+        } catch (e) { reject(problem(e)); }
+        return;
+      }
+      case 'session.rename':
+      case 'session.close': {
+        const config = directConfig, closing = f.type === 'session.close';
+        if (!config || !uuid.test(f.rid) || !uuid.test(f.session)) return reject('Нужен точный ID сессии.');
+        if (closing && f.session === session) return reject('Сначала переключитесь на другую сессию, затем отправьте эту в архив.');
+        const title = typeof f.title === 'string' ? f.title.trim() : '';
+        if (!closing && (!title || Array.from(title).length > 100 || /[\u0000-\u001f\u007f]/.test(title))) return reject('Укажите название до 100 символов в одну строку.');
+        replacingSession = true;
+        try {
+          const path = await bindingFile(getAgentDir(), ctx.cwd, f.session);
+          const bound = await load(path);
+          if (!sameBinding(bound, config, f.session) || directConfig !== config ||
+              (bound.archived === true) !== (f.archived === true) || (closing && bound.archived))
+            return reject('Сессия недоступна. Обновите список.');
+          const updated = await save(getAgentDir(), path, closing ? {...bound, archived:true} : {...bound, title});
+          if (f.session === session) directConfig = updated;
+          if (!closing) respond('session.renamed', {session:f.session, rid:f.rid, title});
+          else respond('session.changed', {rid:f.rid, title:config.title || 'Разговор pi'});
+        } catch (e) { return reject(problem(e)); }
+        finally { replacingSession = false; }
+        return frame({type:'sessions.list', archived:f.archived === true}, reply);
+      }
+      case 'session.select': {
+        if (!directConfig || directConfig.mode || !identity || (f.session === 'new' && f.archived === true) || !uuid.test(f.rid))
+          return reject('Управление сессиями доступно только текущему прямому разговору pi.');
+        if (replacingSession) return remoteSessionAction?.rid === f.rid ? undefined : reject('Дождитесь подтверждения текущего переключения.');
+        if (f.session !== 'new' && (typeof f.session !== 'string' || !uuid.test(f.session)))
+          return reject('Нужен точный ID сессии pi.');
+        replacingSession = true;
+        remoteSessionAction = {type: f.session === 'new' ? 'new' : 'select', rid: f.rid,
+          expected_session: session, archived: f.archived === true, target: f.session === 'new' ? undefined : f.session,
+          feed_prompt: typeof f.feed_prompt === 'string' ? f.feed_prompt : undefined};
+        try { pi.sendUserMessage('/bax-remote-session', {expandPromptTemplates: true}); }
+        catch (e) {
+          remoteSessionAction = undefined; replacingSession = false;
+          return reject(problem(e));
+        }
+        return;
+      }
       case 'run': {
         const next = typeof f.text === 'string' && nextPrefix.test(f.text);
         let content;
@@ -783,6 +965,7 @@ export default function (pi: ExtensionAPI) {
     laterWake = undefined;
   }
   function stop() {
+    directConfig = undefined;
     invalidateBranch();
     void power?.close();
     power = undefined;
@@ -794,8 +977,9 @@ export default function (pi: ExtensionAPI) {
     approval?.finish(false);
     for (const finish of publications.values()) finish({status: 'unknown'});
   }
-  function connect(config: ReturnType<typeof parseRegistration> & {install_id: string}) {
+  function connect(config: ReturnType<typeof parseRegistration> & {install_id: string; mode?: string}) {
     stop();
+    directConfig = config.mode ? undefined : config;
     identity = {agent: config.agent, install_id: config.install_id};
     relayState = 'connecting';
     cursor = branch().length;
@@ -836,7 +1020,14 @@ export default function (pi: ExtensionAPI) {
     if (!c.hasUI) return;
     file = await bindingFile(getAgentDir(), c.cwd, session);
     const v = await load(file);
-    if (v) connect(v);
+    if (v) {
+      selectionReceipt = await readSelectionReceipt(file, session);
+      if (v.archived === true && !v.mode) {
+        v.archived = false;
+        await save(getAgentDir(), file, v);
+      }
+      connect(v);
+    }
   });
   pi.on('session_shutdown', stop);
   pi.on('session_tree', () => {
@@ -848,6 +1039,49 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on('before_agent_start', (e) => {
     instructionSources(e.systemPromptOptions);
+    const feed = branch().reverse().find((entry) => entry.type === 'custom' && entry.customType === 'bax.pi.feed-prompt');
+    if (feed?.type === 'custom' && typeof feed.data === 'string' && feed.data.trim())
+      return {systemPrompt: e.systemPrompt + '\n\n' + feed.data};
+  });
+  pi.registerCommand('bax-remote-bind', {
+    description: 'Восстановить связь pi после создания или выбора сессии',
+    async handler(_, c) {
+      if (!c.hasUI) return c.ui.notify('Новую связь pi не удалось подтвердить.', 'error');
+      try {
+        const current = c.sessionManager.getSessionId();
+        const targetFile = await bindingFile(getAgentDir(), c.cwd, current);
+        const config = await load(targetFile);
+        if (!config || config.mode || config.session_id !== current)
+          throw Error('Нет привязки для этого разговора.');
+        ctx = c; session = current; file = targetFile;
+        selectionReceipt = await readSelectionReceipt(targetFile, current);
+        if (link && identity?.agent === config.agent && identity?.install_id === config.install_id) {
+          if (link.send && selectionReceipt) selection();
+          return;
+        }
+        connect(config);
+      } catch (e) { c.ui.notify(`Новая связь pi не подтверждена: ${problem(e)}`, 'error'); }
+    },
+  });
+  pi.registerCommand('bax-remote-session', {
+    description: 'Создать или открыть сессию pi из Бакса',
+    async handler(_, c) {
+      const action = remoteSessionAction;
+      remoteSessionAction = undefined;
+      if (!action || !replacingSession) return c.ui.notify('Команда доступна только по запросу Бакса.', 'warning');
+      ctx = c;
+      try {
+        await replaceSession(action, c);
+      } catch (e) {
+        selectionReceipt = undefined;
+        if (link?.send && session === action.expected_session)
+          send('error', {session: action.expected_session, rid: action.rid, operation: 'session.select',
+            delivery: 'rejected', code: 'session_command_failed', message: problem(e)});
+        else c.ui.notify(`Переключение сессии не подтверждено: ${problem(e)}`, 'error');
+      } finally {
+        replacingSession = false;
+      }
+    },
   });
   pi.registerCommand('bax-connect', {
     description: 'Подключить именно этот разговор к Баксу',
@@ -870,7 +1104,7 @@ export default function (pi: ExtensionAPI) {
         ))
       )
         return;
-      connect(await save(getAgentDir(), file, config));
+      connect(await save(getAgentDir(), file, {...config, session_id: session}));
     },
   });
   pi.registerCommand('bax-attach', {
@@ -888,7 +1122,7 @@ export default function (pi: ExtensionAPI) {
         bindings.map((v) => v.agent)
       );
       const config = bindings.find((v) => v.agent === agent);
-      if (config) connect(await save(getAgentDir(), file, config));
+      if (config) connect(await save(getAgentDir(), file, {...config, session_id: session, title: undefined, archived: false}));
     },
   });
   pi.registerCommand('bax-status', {

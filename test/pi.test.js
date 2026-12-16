@@ -11,7 +11,7 @@ import {randomUUID, createHmac} from 'node:crypto';
 import {createServer} from 'node:http';
 import {setTimeout as delay} from 'node:timers/promises';
 import {WebSocketServer} from 'ws';
-import {bindingFile, parseRegistration} from '../registration.js';
+import {bindingFile, parseRegistration, save} from '../registration.js';
 import {page, taskContent} from '../conversation.js';
 
 const registration = () => `${randomUUID()}:${randomUUID()}:${'x'.repeat(43)}`;
@@ -93,6 +93,107 @@ test('invalid attachments reject the whole task', () => {
   assert.throws(() => taskContent({...f, attachments: [{mime: 'image/png', data: 'AA=='}]}));
   assert.deepEqual(taskContent(f), [{type: 'text', text: 'Hello'}]);
 });
+
+test(
+  'real pi: create an empty native session remotely, keep the old history, and return without a model call',
+  {timeout: 30000},
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'bax-pi-session-create-')),
+      configDir = join(root, 'config'), cwd = join(root, 'project');
+    await mkdir(configDir); await mkdir(cwd);
+    const oldSession = randomUUID(), frames = [], peers = [], requests = [];
+    const stamp = new Date().toISOString(), safeCwd = cwd.replace(/^[/\\]/, '').replace(/[/\\:]/g, '-');
+    const sessionDir = join(configDir, 'sessions', `--${safeCwd}--`);
+    await mkdir(sessionDir, {recursive:true});
+    const oldPath = join(sessionDir, `${stamp.replace(/[:.]/g,'-')}_${oldSession}.jsonl`);
+    await writeFile(oldPath, [
+      JSON.stringify({type:'session',version:3,id:oldSession,timestamp:stamp,cwd}),
+      JSON.stringify({type:'message',id:'seed0001',parentId:null,timestamp:stamp,message:{role:'user',content:'Исходная история остаётся на месте',timestamp:Date.now()}}),
+      '',
+    ].join('\n'));
+    const http = createServer(async (req, res) => {
+      for await (const _ of req) {}
+      requests.push(req.url); res.writeHead(500); res.end();
+    });
+    http.listen(0, '127.0.0.1'); await once(http, 'listening');
+    const server = new WebSocketServer({server: http}), port = http.address().port;
+    const pairing = `${randomUUID()}:${randomUUID()}:${'x'.repeat(43)}`;
+    const config = parseRegistration(`${pairing} ws://127.0.0.1:${port}/agent`);
+    const sourceFile = await bindingFile(configDir, cwd, oldSession);
+    const saved = await save(configDir, sourceFile, {...config, session_id: oldSession});
+    await writeFile(join(configDir, 'models.json'), JSON.stringify({providers:{fixture:{api:'openai-completions',apiKey:'synthetic',baseUrl:`http://127.0.0.1:${port}/v1`,models:[{id:'fixture',name:'Fixture',reasoning:false,input:['text']} ]}}}));
+    let peer;
+    server.on('connection', ws => {
+      peer = ws; peers.push(ws);
+      ws.on('message', raw => {
+        const f = JSON.parse(raw); frames.push(f);
+        if (f.type === 'hello') ws.send(JSON.stringify({v:1,type:'challenge',nonce:'fixture',ts:42}));
+        if (f.type === 'auth') ws.send(JSON.stringify({v:1,type:'ready',agent:saved.agent,user:'owner'}));
+      });
+    });
+    const child = spawn('pi',['--agent-dir',configDir,'--session',oldPath,'--offline','--mode','rpc','--no-extensions','--no-skills','-e',fileURLToPath(new URL('../',import.meta.url)),'--model','fixture/fixture'],{cwd,env:{PATH:process.env.PATH,HOME:root,TERM:'dumb'},stdio:['pipe','pipe','pipe']});
+    const exit = once(child,'exit'), rpcEvents=[], stderr=[];
+    child.stderr.on('data', chunk => stderr.push(chunk.toString()));
+    t.after(async()=>{if(child.exitCode===null&&child.signalCode===null)child.kill(); await exit; for(const ws of server.clients)ws.terminate();server.close();http.closeAllConnections();http.close();await rm(root,{recursive:true,force:true});});
+    createInterface({input:child.stdout}).on('line',line=>{const event=JSON.parse(line);rpcEvents.push(event);if(event.type==='extension_ui_request') child.stdin.write(JSON.stringify({type:'extension_ui_response',id:event.id,value:event.options?.[0]})+'\n');});
+    const wait = async fn => { for(let i=0;i<500;i++){const value=frames.find(fn);if(value)return value;if(child.exitCode!==null)break;await delay(20);} assert.fail('Missing relay frame: '+frames.map(f=>f.type).join(',')+'; errors='+JSON.stringify(frames.filter(f=>f.type==='error'))+'; rpc='+JSON.stringify(rpcEvents)+'; stderr='+stderr.join('').slice(-1800)); };
+    await wait(f=>f.type==='session.changed'&&f.session===oldSession);
+    const listRid=randomUUID(); peer.send(JSON.stringify({v:1,type:'sessions.list',session:oldSession,rid:listRid}));
+    const original=await wait(f=>f.type==='sessions'&&f.rid===listRid);
+    assert.deepEqual(original.items.map(item=>item.session),[oldSession]);
+    peer.send(JSON.stringify({v:1,type:'sessions.list',archived:false}));
+    const iosList = await wait(f=>f.type==='sessions'&&!f.rid);
+    assert.equal(iosList.selected,oldSession);
+    const createRid=randomUUID().toUpperCase(); peer.send(JSON.stringify({v:1,type:'session.select',session:'new',expected_session:oldSession,rid:createRid,feed_prompt:'Начальная инструкция'}));
+    const changed=await wait(f=>f.type==='session.changed'&&f.rid===createRid);
+    assert.notEqual(changed.session,oldSession);
+    assert.equal(peers.length,2,'native session replacement reconnects the same pi process');
+    assert.equal(frames.filter(f=>f.type==='auth').length,2);
+    assert.equal(requests.length,0,'creating a session does not call the selected model');
+    const emptyRid=randomUUID(); peer.send(JSON.stringify({v:1,type:'history',session:changed.session,rid:emptyRid}));
+    await wait(f=>f.type==='history.done'&&f.history_rid===emptyRid);
+    assert.equal(frames.filter(f=>f.type==='message'&&f.history_rid===emptyRid).length,0);
+    const listAgain=randomUUID(); peer.send(JSON.stringify({v:1,type:'sessions.list',session:changed.session,rid:listAgain}));
+    const rows=await wait(f=>f.type==='sessions'&&f.rid===listAgain);
+    assert.deepEqual(new Set(rows.items.map(item=>item.session)),new Set([oldSession,changed.session]));
+    const returnRid=randomUUID(); peer.send(JSON.stringify({v:1,type:'session.select',session:oldSession,expected_session:changed.session,rid:returnRid}));
+    const returned=await wait(f=>f.type==='session.changed'&&f.rid===returnRid);
+    assert.equal(returned.session,oldSession);
+    async function command(type, fields = {}, response = 'sessions') {
+      const rid = randomUUID();
+      peer.send(JSON.stringify({v:1,type,rid,expected_session:oldSession,...fields}));
+      const frame = await wait(f => f.rid === rid && [response,'error'].includes(f.type));
+      assert.equal(frame.type, response, frame.message);
+      return frame;
+    }
+    const target = {session:changed.session};
+    const listed = await command('sessions.list');
+    assert.ok(listed.items.some(row=>row.session===changed.session),'empty conversation survives leaving it');
+    await command('session.rename',{...target,title:'Заметки',expected_session:changed.session},'error');
+    await command('session.rename',{session:randomUUID(),title:'Чужая'},'error');
+    await command('session.rename',{...target,title:'я'.repeat(101)},'error');
+    await command('session.rename',{...target,title:'не\nстрока'},'error');
+    const renamed = await command('session.rename',{...target,title:'Заметки'},'session.renamed');
+    assert.equal(renamed.session,changed.session);
+    assert.equal(renamed.title,'Заметки');
+    assert.equal((await command('sessions.list',{cursor:'1'})).items.length,1);
+    await command('session.close',{session:oldSession},'error');
+    await command('session.close',target,'session.changed');
+    assert.deepEqual((await command('sessions.list')).items.map(row=>row.session),[oldSession]);
+    const archived = await command('sessions.list',{archived:true});
+    assert.equal(archived.archived,true);
+    assert.deepEqual(archived.items.map(row=>row.title),['Заметки']);
+    await command('session.select',target,'error');
+    const historyRid=randomUUID(); peer.send(JSON.stringify({v:1,type:'history',session:oldSession,rid:historyRid}));
+    await wait(f=>f.type==='history.done'&&f.history_rid===historyRid);
+    assert.ok(frames.some(f=>f.type==='message'&&f.history_rid===historyRid&&f.text==='Исходная история остаётся на месте'));
+    const reopened = await command('session.select',{...target,archived:true},'session.changed');
+    assert.equal(reopened.session, changed.session);
+    assert.equal(reopened.title, 'Заметки');
+    assert.equal((await command('sessions.list',{archived:true})).items.length,0);
+    assert.equal(requests.length,0);
+  }
+);
 
 test(
   'real pi: signed relay, targeted run → native message → streamed and final answer, replay and reconnect',
@@ -349,6 +450,13 @@ test(
     nextTool = {name: 'bax_ask', arguments: JSON.stringify({text: 'Когда?', options: ['Сейчас', 'Завтра']})};
     send('run', {session, rid: randomUUID(), text: 'Спроси'});
     const q = await wait((f) => f.type === 'question' && f.kind === 'choice');
+    const blockedSelectRid = randomUUID(), framesBeforeBlockedSelection = received.length;
+    send('session.select', {session: 'new', expected_session: session, rid: blockedSelectRid});
+    const blockedSelection = await wait((f) => f.type === 'error' && f.rid === blockedSelectRid);
+    assert.equal(blockedSelection.delivery, 'rejected');
+    assert.equal(blockedSelection.operation, 'session.select');
+    assert.ok(!received.slice(framesBeforeBlockedSelection).some((f) => f.type === 'session.changed' && f.rid === blockedSelectRid),
+      'an unresolved question blocks replacing the pi session');
     // Released iOS sends the saved decision with a question_id, but without a rid.
     const mobileChoice = {
       session,
