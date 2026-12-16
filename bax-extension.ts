@@ -10,7 +10,7 @@ import { Type as Type2 } from "typebox";
 // package.json
 var package_default = {
   name: "bax-pi-agent",
-  version: "0.1.12",
+  version: "0.1.13",
   description: "Connect an open pi conversation to Бакс",
   type: "module",
   license: "Apache-2.0",
@@ -1061,12 +1061,20 @@ function extension_default(pi) {
     }
   }
   function stats() {
-    const u = ctx.getContextUsage();
-    send("stats", {
-      model: modelID(ctx.model),
-      effort: ctx.thinkingLevel ?? "off",
-      context: u && { used: u.tokens, max: u.contextWindow }
-    });
+    if (!link?.send) return;
+    let fields;
+    try {
+      if (ctx.sessionManager.getSessionId() !== session) return;
+      const usage = ctx.getContextUsage();
+      fields = {
+        model: modelID(ctx.model),
+        effort: ctx.thinkingLevel ?? "off",
+        context: usage && { used: usage.tokens, max: usage.contextWindow }
+      };
+    } catch {
+      return;
+    }
+    send("stats", fields);
   }
   const answerIntents = /* @__PURE__ */ new Map();
   function restore() {
@@ -1158,6 +1166,7 @@ function extension_default(pi) {
       void unlink2(file + ".selection").catch(() => void 0);
     }
     send("status", { state: reportedState === "busy" ? "busy" : "ready" });
+    stats();
   }
   function replacementIsSafe(c) {
     const unresolved = /* @__PURE__ */ new Set();
@@ -1676,6 +1685,7 @@ function extension_default(pi) {
         return;
       }
       case "context.get":
+        stats();
         contextHistory(reply, f.rid);
         return;
       case "session.compact":
@@ -2176,6 +2186,7 @@ function extension_default(pi) {
     drainLater();
     updater.schedule(ctx);
   });
+  pi.on("session_compact", stats);
   pi.on("model_select", stats);
   pi.on("thinking_level_select", stats);
   pi.registerTool({

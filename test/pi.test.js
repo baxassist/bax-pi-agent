@@ -159,6 +159,8 @@ test(
     const returnRid=randomUUID(); peer.send(JSON.stringify({v:1,type:'session.select',session:oldSession,expected_session:changed.session,rid:returnRid}));
     const returned=await wait(f=>f.type==='session.changed'&&f.rid===returnRid);
     assert.equal(returned.session,oldSession);
+    const restoredStats = await wait(f => f.type === 'stats' && f.session === oldSession && frames.indexOf(f) > frames.indexOf(returned));
+    assert.ok(restoredStats.context.max > 0 && restoredStats.context.used > 0);
     async function command(type, fields = {}, response = 'sessions') {
       const rid = randomUUID();
       peer.send(JSON.stringify({v:1,type,rid,expected_session:oldSession,...fields}));
@@ -281,7 +283,7 @@ test(
             apiKey: 'synthetic',
             baseUrl: `http://127.0.0.1:${port}/v1`,
             models: [
-              {id: 'fixture', name: 'Fixture', reasoning: false, input: ['text', 'image']},
+              {id: 'fixture', name: 'Fixture', reasoning: false, input: ['text', 'image'], contextWindow: 96000},
               {id: 'other', name: 'Other fixture', reasoning: true},
             ],
           },
@@ -414,6 +416,7 @@ test(
     assert.equal(final.text, 'Ответ стенда');
     assert.equal((await wait((f) => f.type === 'delta')).message_id, final.message_id);
     send('run', {rid, session, text: 'Test request'});
+    const contextStart = received.length;
     send('subscribe', {rid: 'history'});
     await wait((f) => f.type === 'history.done' && f.history_rid === 'history');
     assert.deepEqual(
@@ -421,9 +424,14 @@ test(
       ['Test request', 'Ответ стенда', texts[0], 'Ответ стенда', texts[1], 'Ответ стенда']
     );
     assert.equal(requests.length, 3);
+    const snapshot = received.slice(contextStart).find(f => f.type === 'stats' && f.session === session);
+    assert.equal(snapshot?.context?.max, 96000, 'reopening the chat needs a fresh context frame');
+    assert.ok(snapshot.context.used > 0);
     const reconnectStart = received.length;
     peer.terminate();
     await wait((f, index) => index >= reconnectStart && f.type === 'session.changed');
+    const reconnected = await wait((f, index) => index >= reconnectStart && f.type === 'stats' && f.session === session);
+    assert.deepEqual(reconnected.context, snapshot.context);
     const modelConfig = join(config, 'models.json');
     const updatedModels = JSON.parse(await readFile(modelConfig, 'utf8'));
     updatedModels.providers.fixture.models.push({id: 'new-between-opens', name: 'Updated model', reasoning: false});

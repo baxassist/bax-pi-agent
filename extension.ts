@@ -157,12 +157,20 @@ export default function (pi: ExtensionAPI) {
     }
   }
   function stats() {
-    const u = ctx.getContextUsage();
-    send('stats', {
-      model: modelID(ctx.model),
-      effort: ctx.thinkingLevel ?? 'off',
-      context: u && {used: u.tokens, max: u.contextWindow},
-    });
+    if (!link?.send) return;
+    // During replacement the old SDK context may already be disposed. Never
+    // block history delivery or send the previous conversation's counters.
+    let fields;
+    try {
+      if (ctx.sessionManager.getSessionId() !== session) return;
+      const usage = ctx.getContextUsage();
+      fields = {
+        model: modelID(ctx.model),
+        effort: ctx.thinkingLevel ?? 'off',
+        context: usage && {used: usage.tokens, max: usage.contextWindow},
+      };
+    } catch { return; }
+    send('stats', fields);
   }
   const answerIntents = new Map<string, string>();
   function restore() {
@@ -256,9 +264,10 @@ export default function (pi: ExtensionAPI) {
       selectionReceipt = undefined;
       void unlink(file + '.selection').catch(() => undefined);
     }
-    // Session replacement invalidates the previous extension context. The new
-    // session is idle by construction; avoid consulting captured SDK accessors here.
     send('status', {state: reportedState === 'busy' ? 'busy' : 'ready'});
+    // session.changed clears client counters. Rebuild them even if the user
+    // only opens the conversation and never sends another prompt.
+    stats();
   }
   function replacementIsSafe(c: ExtensionContext) {
     const unresolved = new Set<string>();
@@ -821,6 +830,7 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       case 'context.get':
+        stats();
         contextHistory(reply, f.rid);
         return;
       case 'session.compact':
@@ -1345,6 +1355,7 @@ export default function (pi: ExtensionAPI) {
     drainLater();
     updater.schedule(ctx);
   });
+  pi.on('session_compact', stats);
   pi.on('model_select', stats);
   pi.on('thinking_level_select', stats);
   pi.registerTool({
