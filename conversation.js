@@ -23,14 +23,41 @@ export const supports = [
   'skills.list',
   'session.status.get',
 ];
+// Neither tool arguments nor tool output are conversation text. Export only
+// a known action, a source basename or a recognized command prefix.
+const actions = new Map(Object.entries({
+  read: 'Чтение', edit: 'Изменение', write: 'Запись', grep: 'Поиск', find: 'Поиск файлов',
+  ls: 'Список файлов', bash: 'Команда', bax_ask: 'Вопрос', bax_status: 'Проверка связи',
+  bax_publish: 'Публикация в Поток', bax_resolve_question: 'Закрытие вопроса', bax_update: 'Обновление плагина',
+}));
+export function toolStep(id, tool, args) {
+  if (typeof id !== 'string' || !id || !actions.has(tool)) return;
+  const step = {id, tool};
+  if (['read','edit','write','grep'].includes(tool) && typeof args?.path === 'string') {
+    const name = args.path.split(/[\\/]/).at(-1);
+    if (/^[A-Za-z0-9_][A-Za-z0-9_.+-]{0,70}\.(?:swift|py|js|ts|mjs|md|css|html|sh|rs|go)$/.test(name))
+      step.file = name;
+  }
+  if (tool === 'bash' && typeof args?.command === 'string') {
+    const cmd = /^(git (?:status|diff|log|fetch|push|commit|add)|npm (?:test|run build)|rg|ls|find|pytest|xcodebuild|scripts\/unittest\.sh)(?=\s|$)/.exec(args.command);
+    if (cmd) step.command = cmd[1];
+  }
+  return step;
+}
 export function assistantMetadata(entries) {
-  const metadata = new Map();
+  const metadata = new Map(), calls = new Map();
   for (const entry of entries) {
+    if (entry.type === 'message' && entry.message?.role === 'assistant' && Array.isArray(entry.message.content)) {
+      for (const part of entry.message.content) {
+        if (part.type !== 'toolCall' || typeof part.id !== 'string' || !part.id) continue;
+        calls.set(part.id, calls.has(part.id) ? null : toolStep(part.id, part.name, part.arguments));
+      }
+    }
     if (entry.type === 'custom' && entry.customType === 'bax.pi.assistant.meta' &&
         typeof entry.id === 'string' && entry.id && typeof entry.data?.message_id === 'string' &&
         entry.data.message_id) metadata.set(entry.id, entry.data);
   }
-  return metadata;
+  return {metadata, calls};
 }
 // A closed question alone is not proof: it may have been dismissed manually.
 // First bind the exact question and native entry by ID on the selected branch.
@@ -57,7 +84,7 @@ export function deliveredChoice(entries, id, option) {
   return messages[0].content === body;
 }
 
-export function message(entry, index, session, metadata) {
+export function message(entry, index, session, {metadata, calls} = {}) {
   const entryID = typeof entry.id === 'string' && entry.id ? entry.id : randomUUID();
   if (
     entry.type === 'custom' &&
@@ -90,6 +117,13 @@ export function message(entry, index, session, metadata) {
   }
   const remote = entry.type === 'custom_message' && entry.customType === task;
   const m = remote ? entry : entry.type === 'message' ? entry.message : null;
+  if (m?.role === 'toolResult') {
+    const step = calls?.get(m.toolCallId);
+    if (!step || step.tool !== m.toolName || typeof m.isError !== 'boolean') return null;
+    const detail = step.file ?? step.command;
+    const text = (m.isError ? 'Ошибка: ' : '') + actions.get(step.tool) + (detail ? ` · ${detail}` : '');
+    return {id:index+1, message_id:`pi:${session}:${entryID}`, kind:'tool', text, created_at:entry.timestamp};
+  }
   if (!m || (!remote && !['assistant', 'user'].includes(m.role))) return null;
   const parts = Array.isArray(m.content) ? m.content : [];
   const text =

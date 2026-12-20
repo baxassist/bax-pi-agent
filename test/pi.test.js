@@ -60,6 +60,24 @@ test('history pagination omits system prompts, reasoning and tool results', () =
     ['1']
   );
 });
+test('steps survive pagination by call ID without arguments, private paths or output', () => {
+  const call = (id, name, args) => ({type:'toolCall', id, name, arguments:args});
+  const result = (id, toolName, isError=false) => ({type:'message', id:`result-${id}`,
+    message:{role:'toolResult', toolCallId:id, toolName, isError, content:'PRIVATE OUTPUT'}});
+  const calls = {type:'message',id:'calls',message:{role:'assistant',content:[
+    call('a','read',{path:'/PRIVATE/First.swift'}), call('b','read',{path:'Second.swift'}),
+    call('c','bash',{command:'git status -- PRIVATE'}), call('d','read',{path:'.env'}),
+    call('e','edit',{path:'First.swift',edits:['PRIVATE']}), call('f','PRIVATE',{})]}};
+  const entries = [calls,result('b','read'),result('a','read'),result('c','bash',true),
+    result('d','read'),result('e','edit'),result('f','PRIVATE'),result(null,'read')];
+  const rows = page(entries,0,20,'s');
+  assert.deepEqual(rows.map(x=>x.text), ['Чтение · Second.swift','Чтение · First.swift',
+    'Ошибка: Команда · git status','Чтение','Изменение · First.swift']);
+  assert.ok(rows.every(x=>x.kind==='tool'));
+  assert.ok(!JSON.stringify(rows).includes('PRIVATE'));
+  assert.deepEqual(page(entries,rows[2].id,2,'s'),rows.slice(0,2));
+  assert.deepEqual(page([calls,calls,result('a','read')],0,10,'s'),[]);
+});
 test('colliding timestamps, compaction, interrupted message and a branch keep independent IDs', () => {
   const session = randomUUID(),
     ts = 1730000000000;
@@ -566,12 +584,16 @@ test(
     rpc({type: 'prompt', id: 'gate', message: '/bax-approvals'});
     for (let i = 0; i < 100 && !commands.some((c) => c.id === 'gate'); i++) await delay(20);
     assert.ok(commands.some((c) => c.id === 'gate' && c.success));
-    nextTool = {name: 'write', arguments: JSON.stringify({path: 'blocked.txt', content: 'must not run'})};
+    nextTool = {name: 'write', arguments: JSON.stringify({path: 'blocked.swift', content: 'must not run'})};
     send('run', {session, rid: randomUUID(), text: 'Controlled gate'});
     const gate = await wait((f) => f.type === 'question' && f.kind === 'permission');
     send('answer', {session, rid: randomUUID(), question_id: gate.question_id, verdict: 'deny'});
     await wait((f) => f.type === 'question.resolved' && f.question_id === gate.question_id);
-    await assert.rejects(stat(join(cwd, 'blocked.txt')), {code: 'ENOENT'});
+    await assert.rejects(stat(join(cwd, 'blocked.swift')), {code: 'ENOENT'});
+    const running = received.flatMap(f => f.view?.steps ?? []).find(s => s.file === 'blocked.swift' && s.state === 'running');
+    assert.ok(running?.id && running.tool === 'write');
+    assert.ok(!JSON.stringify(running).includes('must not run'));
+    await wait(f => f.type === 'message' && f.kind === 'tool' && f.text === 'Ошибка: Запись · blocked.swift');
     const fresh = (start) => (predicate) => wait((f, i) => i >= start && predicate(f));
     const begin = received.length,
       here = fresh(begin);

@@ -7,7 +7,7 @@ import manifest from './package.json';
 import {Relay} from './relay.js';
 import {bindingFile, load, parseRegistration, projectBindings, save, uuid} from './registration.js';
 import {Voice} from './voice.js';
-import {assistantMetadata, deliveredChoice, materialize, message, page, supports, task, taskContent} from './conversation.js';
+import {assistantMetadata, deliveredChoice, materialize, message, page, supports, task, taskContent, toolStep} from './conversation.js';
 import {files} from './project.js';
 import {PowerGuard} from './power.js';
 import {outputPictures} from './pictures.js';
@@ -265,14 +265,14 @@ export default function (pi: ExtensionAPI) {
     }
   }
   function selection() {
-    send('caps', {mode: 'project', supports: capabilities(), window_archive: true, remember: false, voice_jobs: true});
+    send('caps', {mode: 'project', supports: capabilities(), readonly: false, window_archive: true, remember: false, voice_jobs: true});
     const request = selectionReceipt?.session === session ? selectionReceipt : undefined;
     const acknowledged = send('session.changed', {title: directConfig?.title || 'Разговор pi', ...(request && {rid: request.rid})});
     if (acknowledged && request) {
       selectionReceipt = undefined;
       void unlink(file + '.selection').catch(() => undefined);
     }
-    send('status', {state: reportedState === 'busy' ? 'busy' : 'ready'});
+    send('status', {state: state()});
     // session.changed clears client counters. Rebuild them even if the user
     // only opens the conversation and never sends another prompt.
     stats();
@@ -1321,14 +1321,16 @@ export default function (pi: ExtensionAPI) {
   pi.on('tool_execution_start', (e) => {
     if (runId) {
       live(); // A visible intermediate answer must not wait for a long tool to finish.
-      view.steps.push({tool: e.toolName, state: 'running', id: e.toolCallId});
+      const step = toolStep(e.toolCallId, e.toolName, e.args);
+      if (!step || view.steps.some((s) => s.id === step.id)) return;
+      view.steps.push({...step, state: 'running'});
       if (view.steps.length > 12) view.steps.shift();
       pushView();
     }
   });
   pi.on('tool_execution_end', (e) => {
     const step = view.steps.find((s) => s.id === e.toolCallId);
-    if (step) {
+    if (step && step.state === 'running' && typeof e.isError === 'boolean') {
       step.state = e.isError ? 'failed' : 'done';
       pushView();
     }
