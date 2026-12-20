@@ -7,7 +7,7 @@ import manifest from './package.json';
 import {Relay} from './relay.js';
 import {bindingFile, load, parseRegistration, projectBindings, save, uuid} from './registration.js';
 import {Voice} from './voice.js';
-import {assistantMetadata, materialize, message, page, supports, task, taskContent} from './conversation.js';
+import {assistantMetadata, deliveredChoice, materialize, message, page, supports, task, taskContent} from './conversation.js';
 import {files} from './project.js';
 import {PowerGuard} from './power.js';
 import {outputPictures} from './pictures.js';
@@ -178,7 +178,11 @@ export default function (pi: ExtensionAPI) {
     answerIntents.clear();
     gates = false;
     voice.restore(branch());
-    for (const e of branch())
+    for (const e of branch()) {
+      if (e.type === 'custom_message' && e.customType === task) {
+        const answer = (e.details as {answer?: string})?.answer;
+        if (answer) questions.delete(answer); // native admission may precede the resolved marker
+      }
       if (e.type === 'custom') {
         if (e.customType === 'bax.pi.approvals') gates = e.data === true;
         if (
@@ -195,6 +199,7 @@ export default function (pi: ExtensionAPI) {
           questions.delete((e.data as {id: string}).id);
         if (e.customType === 'bax.pi.resolved' && typeof e.data === 'string') questions.delete(e.data);
       }
+    }
   }
   const shown = new Set<string>();
   function card(replay = false) {
@@ -237,7 +242,10 @@ export default function (pi: ExtensionAPI) {
   function snapshot(force = false) {
     const raw = approval?.card ?? questions.values().next().value;
     const q = raw ? {...raw} : null;
-    if (q) delete q.run;
+    if (q) {
+      delete q.run;
+      if (answerIntents.has(q.question_id)) q.answer_queued = true;
+    }
     return view.snapshot(
       {
         state: reportedState,
@@ -903,7 +911,13 @@ export default function (pi: ExtensionAPI) {
         const q = questions.get(f.question_id);
         // Legacy iOS identifies a choice by its card only. Use that card's own
         // UUID as the stable delivery id; never infer a question from selection.
-        if (q && f.rid === undefined) f = {...f, rid: q.question_id};
+        if (f.rid === undefined) f = {...f, rid: f.question_id};
+        if (!q && uuid.test(f.question_id) && uuid.test(f.rid) && f.verdict === 'choice' &&
+            typeof f.option === 'string' && f.option.trim() && f.option.length <= 8000 &&
+            deliveredChoice(branch(), f.question_id, f.option)) {
+          send('question.resolved', {question_id: f.question_id, delivery: 'accepted'});
+          return;
+        }
         if (
           !q ||
           f.verdict !== 'choice' ||
@@ -913,11 +927,14 @@ export default function (pi: ExtensionAPI) {
           !uuid.test(f.rid)
         )
           return reject('Нет такого открытого вопроса или ответа.');
-        if (pending.has(f.rid)) return;
+        if (answerIntents.has(q.question_id)) {
+          if (viewEnabled) respond('session.view', {view: snapshot(true)});
+          return;
+        }
+        if (pending.has(f.rid)) return reject('Этот ID уже занят другой отправкой.');
         if (pending.size >= 32) return reject('Очередь pi заполнена.');
         if (runId && q.run !== runId)
           return reject('Вопрос относится к другому ходу. Дождитесь окончания текущей задачи.');
-        if (answerIntents.has(q.question_id)) return reject('Ответ уже ожидает доставки.');
         if (!runId && !ctx.isIdle()) return reject('Ход меняется. Ответ не отправлен.');
         let content = `${q.text}\nОтвет: ${f.option}`;
         if (q.group_id) {
@@ -954,8 +971,12 @@ export default function (pi: ExtensionAPI) {
             model: modelID(ctx.model),
             size: Buffer.byteLength(content),
           });
+          pushView(); // queued until pi actually admits the correction at the turn boundary
         } else if (ctx.isIdle()) queue(f.rid, content, {answer: q.question_id});
-        else return reject('Ход меняется. Ответ не отправлен.');
+        else {
+          answerIntents.delete(q.question_id);
+          return reject('Ход меняется. Ответ не отправлен.');
+        }
         return;
       }
       default:

@@ -10,7 +10,7 @@ import { Type as Type2 } from "typebox";
 // package.json
 var package_default = {
   name: "bax-pi-agent",
-  version: "0.1.14",
+  version: "0.1.15",
   description: "Connect an open pi conversation to Бакс",
   type: "module",
   license: "Apache-2.0",
@@ -438,6 +438,27 @@ function assistantMetadata(entries) {
     if (entry2.type === "custom" && entry2.customType === "bax.pi.assistant.meta" && typeof entry2.id === "string" && entry2.id && typeof entry2.data?.message_id === "string" && entry2.data.message_id) metadata.set(entry2.id, entry2.data);
   }
   return metadata;
+}
+function deliveredChoice(entries, id, option) {
+  const cards = [], parts = [], messages = [];
+  for (const e of entries) {
+    if (e.type === "custom_message" && e.customType === task && e.details?.answer === id) messages.push(e);
+    if (e.type !== "custom") continue;
+    if (e.customType === "bax.pi.question" && e.data?.question_id === id) cards.push(e.data);
+    if (e.customType === "bax.pi.group" && Array.isArray(e.data))
+      cards.push(...e.data.filter((q2) => q2?.question_id === id));
+    if (e.customType === "bax.pi.group.answer" && e.data?.id) parts.push(e.data);
+  }
+  if (cards.length !== 1) return false;
+  const q = cards[0], content = `${q.text}
+Ответ: ${option}`;
+  const own = parts.filter((p) => p.id === id);
+  if (own.length) return !!q.group_id && own.length === 1 && own[0].group === q.group_id && own[0].content === content && !messages.length;
+  if (messages.length !== 1) return false;
+  if (!q.group_id) return messages[0].content === content;
+  const previous = parts.filter((p) => p.group === q.group_id);
+  const body = [...previous, { index: q.index, content }].sort((a, b) => a.index - b.index).map((p) => p.content).join("\n\n");
+  return messages[0].content === body;
 }
 function message(entry2, index, session, metadata) {
   const entryID = typeof entry2.id === "string" && entry2.id ? entry2.id : randomUUID3();
@@ -1083,7 +1104,11 @@ function extension_default(pi) {
     answerIntents.clear();
     gates = false;
     voice.restore(branch());
-    for (const e of branch())
+    for (const e of branch()) {
+      if (e.type === "custom_message" && e.customType === task) {
+        const answer = e.details?.answer;
+        if (answer) questions.delete(answer);
+      }
       if (e.type === "custom") {
         if (e.customType === "bax.pi.approvals") gates = e.data === true;
         if (e.customType === "bax.pi.question" && e.data && typeof e.data === "object" && "question_id" in e.data && typeof e.data.question_id === "string")
@@ -1095,6 +1120,7 @@ function extension_default(pi) {
           questions.delete(e.data.id);
         if (e.customType === "bax.pi.resolved" && typeof e.data === "string") questions.delete(e.data);
       }
+    }
   }
   const shown = /* @__PURE__ */ new Set();
   function card(replay = false) {
@@ -1139,7 +1165,10 @@ function extension_default(pi) {
   function snapshot(force = false) {
     const raw = approval?.card ?? questions.values().next().value;
     const q = raw ? { ...raw } : null;
-    if (q) delete q.run;
+    if (q) {
+      delete q.run;
+      if (answerIntents.has(q.question_id)) q.answer_queued = true;
+    }
     return view.snapshot(
       {
         state: reportedState,
@@ -1751,14 +1780,21 @@ function extension_default(pi) {
           return;
         }
         const q = questions.get(f.question_id);
-        if (q && f.rid === void 0) f = { ...f, rid: q.question_id };
+        if (f.rid === void 0) f = { ...f, rid: f.question_id };
+        if (!q && uuid.test(f.question_id) && uuid.test(f.rid) && f.verdict === "choice" && typeof f.option === "string" && f.option.trim() && f.option.length <= 8e3 && deliveredChoice(branch(), f.question_id, f.option)) {
+          send("question.resolved", { question_id: f.question_id, delivery: "accepted" });
+          return;
+        }
         if (!q || f.verdict !== "choice" || typeof f.option !== "string" || !f.option.trim() || f.option.length > 8e3 || !uuid.test(f.rid))
           return reject("Нет такого открытого вопроса или ответа.");
-        if (pending.has(f.rid)) return;
+        if (answerIntents.has(q.question_id)) {
+          if (viewEnabled) respond("session.view", { view: snapshot(true) });
+          return;
+        }
+        if (pending.has(f.rid)) return reject("Этот ID уже занят другой отправкой.");
         if (pending.size >= 32) return reject("Очередь pi заполнена.");
         if (runId && q.run !== runId)
           return reject("Вопрос относится к другому ходу. Дождитесь окончания текущей задачи.");
-        if (answerIntents.has(q.question_id)) return reject("Ответ уже ожидает доставки.");
         if (!runId && !ctx.isIdle()) return reject("Ход меняется. Ответ не отправлен.");
         let content = `${q.text}
 Ответ: ${f.option}`;
@@ -1787,8 +1823,12 @@ function extension_default(pi) {
             model: modelID(ctx.model),
             size: Buffer.byteLength(content)
           });
+          pushView();
         } else if (ctx.isIdle()) queue(f.rid, content, { answer: q.question_id });
-        else return reject("Ход меняется. Ответ не отправлен.");
+        else {
+          answerIntents.delete(q.question_id);
+          return reject("Ход меняется. Ответ не отправлен.");
+        }
         return;
       }
       default:

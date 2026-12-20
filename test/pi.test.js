@@ -12,7 +12,18 @@ import {createServer} from 'node:http';
 import {setTimeout as delay} from 'node:timers/promises';
 import {WebSocketServer} from 'ws';
 import {bindingFile, parseRegistration, save} from '../registration.js';
-import {page, taskContent} from '../conversation.js';
+import {deliveredChoice, page, taskContent} from '../conversation.js';
+
+test('manual resolution, a foreign entry or ambiguous evidence cannot acknowledge a choice', () => {
+  const question_id = randomUUID();
+  const q = {type: 'custom', customType: 'bax.pi.question', data: {question_id, text: 'Когда?'}};
+  const closed = {type: 'custom', customType: 'bax.pi.resolved', data: question_id};
+  const native = {type: 'custom_message', customType: 'bax.pi.task', details: {answer: question_id}, content: 'Когда?\nОтвет: Сейчас'};
+  assert.equal(deliveredChoice([q, closed], question_id, 'Сейчас'), false);
+  assert.equal(deliveredChoice([q, closed, {...native, details: {answer: randomUUID()}}], question_id, 'Сейчас'), false);
+  assert.equal(deliveredChoice([q, native, native], question_id, 'Сейчас'), false);
+  assert.equal(deliveredChoice([q, native], question_id, 'Сейчас'), true);
+});
 
 const registration = () => `${randomUUID()}:${randomUUID()}:${'x'.repeat(43)}`;
 test('credentials only go to TLS or loopback, and never into the URL', () => {
@@ -233,7 +244,7 @@ test(
       rid = randomUUID(),
       received = [],
       requests = [];
-    let nextTool;
+    let nextTool, holdChoice = false, releaseChoice;
     const http = createServer(async (req, res) => {
       const chunks = [];
       for await (const part of req) chunks.push(part);
@@ -263,9 +274,14 @@ test(
       if (nextTool) {
         const call = {index: 0, id: 'call_' + randomUUID(), type: 'function', function: nextTool};
         nextTool = undefined;
+        if (call.function.name === 'bax_ask' && holdChoice) {
+          holdChoice = false;
+          releaseChoice = Promise.withResolvers();
+        }
         res.end(sse({role: 'assistant', tool_calls: [call]}) + sse({}, 'tool_calls') + 'data: [DONE]\n\n');
         return;
       }
+      if (releaseChoice) await releaseChoice.promise;
       const finalInput = JSON.stringify(
         requests
           .at(-1)
@@ -472,6 +488,7 @@ test(
     assert.equal(requests.length, 4);
     send('voice.status', {session, rid: 'other', client_id: randomUUID(), turn_id: accepted.turn_id});
     assert.equal((await wait((f) => f.rid === 'other')).status, 'unknown');
+    holdChoice = true;
     nextTool = {name: 'bax_ask', arguments: JSON.stringify({text: 'Когда?', options: ['Сейчас', 'Завтра']})};
     send('run', {session, rid: randomUUID(), text: 'Спроси'});
     const q = await wait((f) => f.type === 'question' && f.kind === 'choice');
@@ -489,12 +506,32 @@ test(
       verdict: 'choice',
       option: 'Завтра',
     };
+    const queuedAt = received.length;
     send('answer', mobileChoice);
+    try {
+      const pending = (f) => f.type === 'session.view' && f.view.question?.question_id === q.question_id &&
+        f.view.question.answer_queued === true;
+      await wait((f, i) => i >= queuedAt && pending(f));
+      const again = received.length;
+      send('answer', mobileChoice);
+      await wait((f, i) => i >= again && pending(f));
+      assert.ok(!received.slice(queuedAt).some(f => f.question_id === q.question_id &&
+        ['error', 'question.resolved'].includes(f.type)), 'waiting for a tool is not a receipt or a refusal');
+    } finally { releaseChoice.resolve(); releaseChoice = undefined; }
     const receipt = await wait((f) => f.question_id === q.question_id && ['error', 'question.resolved'].includes(f.type));
     assert.equal(receipt.type, 'question.resolved', 'a mobile choice without rid must be accepted');
-    send('answer', mobileChoice);
-    await wait((f) => f.type === 'error' && f.question_id === q.question_id && f.delivery === 'rejected');
     await wait((f) => f.type === 'message' && f.text === 'Когда?\nОтвет: Завтра');
+    assert.equal(received.slice(queuedAt).filter(f => f.type === 'message' && f.rid === q.question_id).length, 1);
+    const retryStart = received.length;
+    send('answer', mobileChoice);
+    const replayReceipt = await wait((f, i) => i >= retryStart && f.question_id === q.question_id &&
+      ['error', 'question.resolved'].includes(f.type));
+    assert.equal(replayReceipt.type, 'question.resolved', 'retry after a lost receipt must return the receipt');
+    assert.equal(replayReceipt.delivery, 'accepted');
+    assert.ok(!received.slice(retryStart).some(f => f.type === 'run.received' && f.rid === q.question_id));
+    const mismatchStart = received.length;
+    send('answer', {...mobileChoice, option: 'Сейчас'});
+    await wait((f, i) => i >= mismatchStart && f.type === 'error' && f.question_id === q.question_id && f.delivery === 'rejected');
     rpc({type: 'prompt', id: 'gate', message: '/bax-approvals'});
     for (let i = 0; i < 100 && !commands.some((c) => c.id === 'gate'); i++) await delay(20);
     assert.ok(commands.some((c) => c.id === 'gate' && c.success));
@@ -803,6 +840,13 @@ test(
         f.current_model === 'fixture/fixture' &&
         f.current_effort === 'off'
     );
+    for (const [question_id, option] of [[q.question_id, mobileChoice.option], [one.question_id, 'Дома'], [two.question_id, 'Утром']]) {
+      send('answer', {session, question_id, verdict: 'choice', option});
+      const replay = await reopened(f => f.question_id === question_id && ['error', 'question.resolved'].includes(f.type));
+      assert.equal(replay.type, 'question.resolved');
+      assert.equal(replay.delivery, 'accepted');
+    }
+    assert.equal(requests.length, count, 'a receipt replay never executes the answer');
     send('run', {rid, client_id: rid, session, text: 'Test request'});
     await reopened((f) => f.type === 'run.received' && f.rid === rid);
     send('run', {rid, client_id: rid, session, text: 'Changed after restart'});

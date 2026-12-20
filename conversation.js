@@ -32,6 +32,31 @@ export function assistantMetadata(entries) {
   }
   return metadata;
 }
+// A closed question alone is not proof: it may have been dismissed manually.
+// First bind the exact question and native entry by ID on the selected branch.
+// Only then check that the immutable choice matches the already delivered body.
+export function deliveredChoice(entries, id, option) {
+  const cards = [], parts = [], messages = [];
+  for (const e of entries) {
+    if (e.type === 'custom_message' && e.customType === task && e.details?.answer === id) messages.push(e);
+    if (e.type !== 'custom') continue;
+    if (e.customType === 'bax.pi.question' && e.data?.question_id === id) cards.push(e.data);
+    if (e.customType === 'bax.pi.group' && Array.isArray(e.data))
+      cards.push(...e.data.filter(q => q?.question_id === id));
+    if (e.customType === 'bax.pi.group.answer' && e.data?.id) parts.push(e.data);
+  }
+  if (cards.length !== 1) return false;
+  const q = cards[0], content = `${q.text}\nОтвет: ${option}`;
+  const own = parts.filter(p => p.id === id);
+  if (own.length) return !!q.group_id && own.length === 1 && own[0].group === q.group_id &&
+    own[0].content === content && !messages.length;
+  if (messages.length !== 1) return false;
+  if (!q.group_id) return messages[0].content === content;
+  const previous = parts.filter(p => p.group === q.group_id);
+  const body = [...previous, {index: q.index, content}].sort((a, b) => a.index - b.index).map(p => p.content).join('\n\n');
+  return messages[0].content === body;
+}
+
 export function message(entry, index, session, metadata) {
   const entryID = typeof entry.id === 'string' && entry.id ? entry.id : randomUUID();
   if (
