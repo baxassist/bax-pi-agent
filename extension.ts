@@ -561,6 +561,9 @@ export default function (pi: ExtensionAPI) {
         respond('message', {...row, history_rid: f.rid});
       if (f.type === 'subscribe') {
         cursor = entries.length;
+        // Only this subscriber should receive the pending prefix, not every
+        // open client, an older page or an unaddressed legacy reader.
+        if (f.rid && streaming && prefix) respond('delta', {...streaming, history_rid: f.rid, chunk: prefix});
         card(true);
         for (const m of [...later.values(), ...corrections.values()]) queued(m);
       }
@@ -984,6 +987,8 @@ export default function (pi: ExtensionAPI) {
     }
   }
   function invalidateBranch() {
+    streaming = undefined;
+    prefix = '';
     branchEpoch++;
     lastRun = '';
     viewEnabled = false;
@@ -1269,15 +1274,22 @@ export default function (pi: ExtensionAPI) {
     failed = false;
     send('status', {state: 'busy'});
   });
-  let streaming: {message_id: string; turn_id: string; effort: string} | undefined;
+  let streaming: {id: number; message_id: string; turn_id: string; effort: string} | undefined;
+  let prefix = ''; // Only the visible text of this unfinished message, in memory.
   pi.on('message_start', (e) => {
     const m = e.message;
-    if (m.role === 'assistant' && identity)
+    if (m.role === 'assistant' && identity) {
+      // Publish the committed prompt before the first chunk. This is a provisional
+      // sort cursor only: the final row takes its real cursor from the journal.
+      live();
+      prefix = '';
       streaming = {
+        id: (link?.send ? cursor : branch().length) + 1,
         message_id: `pi:${session}:a:${randomUUID()}`,
         turn_id: runId,
         effort: pi.getThinkingLevel(),
       };
+    }
     if (m.role !== 'custom' || m.customType !== task) return;
     const details = m.details as {rid?: string; answer?: string; voice_client?: string; traceparent?: string};
     if (details?.traceparent) runTrace = details.traceparent;
@@ -1293,17 +1305,22 @@ export default function (pi: ExtensionAPI) {
     failed = e.message.stopReason === 'error';
     const meta = streaming,
       owner = identity;
-    streaming = undefined;
     if (!meta || !owner) return;
     const images = await outputPictures(ctx.cwd, e.message.content);
+    if (streaming !== meta) return;
+    streaming = undefined;
+    prefix = '';
     if (identity === owner)
       pi.appendEntry('bax.pi.assistant.meta', {
-        ...meta,
+        message_id: meta.message_id,
+        turn_id: meta.turn_id,
+        effort: meta.effort,
         ...(images.length && {images}),
       });
   });
   pi.on('tool_execution_start', (e) => {
     if (runId) {
+      live(); // A visible intermediate answer must not wait for a long tool to finish.
       view.steps.push({tool: e.toolName, state: 'running', id: e.toolCallId});
       if (view.steps.length > 12) view.steps.shift();
       pushView();
@@ -1319,7 +1336,10 @@ export default function (pi: ExtensionAPI) {
   pi.on('message_update', (e) => {
     const d = e.assistantMessageEvent;
     // A delta without its start has no safe target. The final row still arrives via live().
-    if (d.type === 'text_delta' && streaming) send('delta', {...streaming, chunk: d.delta});
+    if (d.type === 'text_delta' && streaming) {
+      prefix += d.delta;
+      send('delta', {...streaming, chunk: d.delta});
+    }
   });
   pi.on('turn_start', () => {
     reconcile();

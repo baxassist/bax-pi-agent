@@ -10,7 +10,7 @@ import { Type as Type2 } from "typebox";
 // package.json
 var package_default = {
   name: "bax-pi-agent",
-  version: "0.1.15",
+  version: "0.1.16",
   description: "Connect an open pi conversation to Бакс",
   type: "module",
   license: "Apache-2.0",
@@ -1461,6 +1461,7 @@ function extension_default(pi) {
         respond("message", { ...row, history_rid: f.rid });
       if (f.type === "subscribe") {
         cursor = entries.length;
+        if (f.rid && streaming && prefix) respond("delta", { ...streaming, history_rid: f.rid, chunk: prefix });
         card(true);
         for (const m of [...later.values(), ...corrections.values()]) queued(m);
       }
@@ -1836,6 +1837,8 @@ function extension_default(pi) {
     }
   }
   function invalidateBranch() {
+    streaming = void 0;
+    prefix = "";
     branchEpoch++;
     lastRun = "";
     viewEnabled = false;
@@ -2122,14 +2125,19 @@ function extension_default(pi) {
     send("status", { state: "busy" });
   });
   let streaming;
+  let prefix = "";
   pi.on("message_start", (e) => {
     const m = e.message;
-    if (m.role === "assistant" && identity)
+    if (m.role === "assistant" && identity) {
+      live();
+      prefix = "";
       streaming = {
+        id: (link?.send ? cursor : branch().length) + 1,
         message_id: `pi:${session}:a:${randomUUID5()}`,
         turn_id: runId,
         effort: pi.getThinkingLevel()
       };
+    }
     if (m.role !== "custom" || m.customType !== task) return;
     const details2 = m.details;
     if (details2?.traceparent) runTrace = details2.traceparent;
@@ -2144,17 +2152,22 @@ function extension_default(pi) {
     if (e.message.role !== "assistant") return;
     failed = e.message.stopReason === "error";
     const meta = streaming, owner = identity;
-    streaming = void 0;
     if (!meta || !owner) return;
     const images = await outputPictures(ctx.cwd, e.message.content);
+    if (streaming !== meta) return;
+    streaming = void 0;
+    prefix = "";
     if (identity === owner)
       pi.appendEntry("bax.pi.assistant.meta", {
-        ...meta,
+        message_id: meta.message_id,
+        turn_id: meta.turn_id,
+        effort: meta.effort,
         ...images.length && { images }
       });
   });
   pi.on("tool_execution_start", (e) => {
     if (runId) {
+      live();
       view.steps.push({ tool: e.toolName, state: "running", id: e.toolCallId });
       if (view.steps.length > 12) view.steps.shift();
       pushView();
@@ -2169,7 +2182,10 @@ function extension_default(pi) {
   });
   pi.on("message_update", (e) => {
     const d = e.assistantMessageEvent;
-    if (d.type === "text_delta" && streaming) send("delta", { ...streaming, chunk: d.delta });
+    if (d.type === "text_delta" && streaming) {
+      prefix += d.delta;
+      send("delta", { ...streaming, chunk: d.delta });
+    }
   });
   pi.on("turn_start", () => {
     reconcile();

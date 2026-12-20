@@ -245,6 +245,8 @@ test(
       received = [],
       requests = [];
     let nextTool, holdChoice = false, releaseChoice;
+    const finishFirst = Promise.withResolvers();
+    t.after(() => finishFirst.resolve());
     const http = createServer(async (req, res) => {
       const chunks = [];
       for await (const part of req) chunks.push(part);
@@ -278,7 +280,8 @@ test(
           holdChoice = false;
           releaseChoice = Promise.withResolvers();
         }
-        res.end(sse({role: 'assistant', tool_calls: [call]}) + sse({}, 'tool_calls') + 'data: [DONE]\n\n');
+        const intro = releaseChoice ? sse({role: 'assistant', content: 'Уточню время.'}) : '';
+        res.end(intro + sse({role: 'assistant', tool_calls: [call]}) + sse({}, 'tool_calls') + 'data: [DONE]\n\n');
         return;
       }
       if (releaseChoice) await releaseChoice.promise;
@@ -291,7 +294,11 @@ test(
       const output = finalInput.includes('Новый ход после отмены')
         ? 'Результат\\n![Готово](result.png)\\n![Нет файла](absent.png)'.replaceAll('\\n', '\n')
         : 'Ответ стенда';
-      res.end(sse({role: 'assistant', content: output}) + sse({}, 'stop') + 'data: [DONE]\n\n');
+      if (requests.length === 1) {
+        res.write(sse({role: 'assistant', content: 'Ответ '}));
+        await finishFirst.promise;
+        res.end(sse({content: 'стенда'}) + sse({}, 'stop') + 'data: [DONE]\n\n');
+      } else res.end(sse({role: 'assistant', content: output}) + sse({}, 'stop') + 'data: [DONE]\n\n');
     });
     http.listen(0, '127.0.0.1');
     await once(http, 'listening');
@@ -422,6 +429,17 @@ test(
     assert.equal((await wait((f) => f.type === 'error')).delivery, 'rejected');
     send('run', {rid, session, text: 'Test request'});
     await wait((f) => f.type === 'run.received' && f.rid === rid);
+    const firstChunk = await wait((f) => f.type === 'delta' && f.chunk === 'Ответ ');
+    assert.ok(!received.some((f) => f.type === 'done'));
+    assert.ok(Number.isSafeInteger(firstChunk.id) && firstChunk.id > 0, 'live reply needs a positive display cursor before the final message');
+    const prompt = received.find(f => f.type === 'message' && f.kind === 'user' && f.rid === rid);
+    assert.ok(prompt && firstChunk.id > prompt.id, 'echo before first text, not after the reply');
+    send('subscribe', {rid: 'mid-stream', session});
+    await wait(f => f.type === 'history.done' && f.history_rid === 'mid-stream');
+    const partial = received.filter(f => f.type === 'delta' && f.history_rid === 'mid-stream');
+    assert.deepEqual(partial.map(f => [f.message_id, f.chunk, f.id]), [[firstChunk.message_id, 'Ответ ', firstChunk.id]]);
+    assert.equal(requests.length, 1);
+    finishFirst.resolve();
     for (let i = 0; i < 150 && !(await stat(entered).catch(() => null)); i++) await delay(20);
     await stat(entered);
     const followups = [randomUUID(), randomUUID()];
@@ -447,7 +465,14 @@ test(
     assert.ok(JSON.stringify(requests[0].messages).includes('Test request'));
     const final = await wait((f) => f.type === 'message' && f.kind === 'assistant');
     assert.equal(final.text, 'Ответ стенда');
-    assert.equal((await wait((f) => f.type === 'delta')).message_id, final.message_id);
+    assert.equal(firstChunk.message_id, final.message_id);
+    assert.equal(firstChunk.turn_id, final.turn_id);
+    assert.equal(firstChunk.session, final.session);
+    assert.equal(received.filter(f => f.type === 'message' && !f.history_rid && f.message_id === final.message_id).length, 1);
+    const chunks = received.filter(f => f.type === 'delta' && !f.history_rid && f.message_id === final.message_id);
+    assert.deepEqual(chunks.map(f => f.chunk), ['Ответ ', 'стенда']);
+    assert.ok(chunks.every(f => f.id === firstChunk.id));
+    assert.ok(received.indexOf(final) < received.findIndex(f => f.type === 'done' && f.turn_id === final.turn_id));
     send('run', {rid, session, text: 'Test request'});
     const contextStart = received.length;
     send('subscribe', {rid: 'history'});
@@ -457,6 +482,8 @@ test(
       ['Test request', 'Ответ стенда', texts[0], 'Ответ стенда', texts[1], 'Ответ стенда']
     );
     assert.equal(requests.length, 3);
+    const replay = received.slice(contextStart).filter(f => f.type === 'message' && f.history_rid === 'history' && f.message_id === final.message_id);
+    assert.deepEqual(replay.map(f => [f.text, f.id]), [[final.text, final.id]]);
     const snapshot = received.slice(contextStart).find(f => f.type === 'stats' && f.session === session);
     assert.equal(snapshot?.context?.max, 96000, 'reopening the chat needs a fresh context frame');
     assert.ok(snapshot.context.used > 0);
@@ -492,6 +519,10 @@ test(
     nextTool = {name: 'bax_ask', arguments: JSON.stringify({text: 'Когда?', options: ['Сейчас', 'Завтра']})};
     send('run', {session, rid: randomUUID(), text: 'Спроси'});
     const q = await wait((f) => f.type === 'question' && f.kind === 'choice');
+    const intro = received.find(f => f.type === 'delta' && f.chunk === 'Уточню время.');
+    assert.ok(intro && intro.id > 0);
+    assert.ok(received.slice(0, received.indexOf(q)).some(f => f.type === 'message' &&
+      f.message_id === intro.message_id && f.text === 'Уточню время.'), 'intermediate message before the tool asks');
     const blockedSelectRid = randomUUID(), framesBeforeBlockedSelection = received.length;
     send('session.select', {session: 'new', expected_session: session, rid: blockedSelectRid});
     const blockedSelection = await wait((f) => f.type === 'error' && f.rid === blockedSelectRid);
