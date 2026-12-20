@@ -679,8 +679,16 @@ test(
     assert.equal(deferred.pending, true);
     assert.equal(deferred.current_model, 'fixture/fixture');
     assert.equal(deferred.model, 'fixture/other');
+    const active = await after((f) => f.type === 'session.view' && f.view.turn_id && f.view.actions.includes('cancel'));
+    const expected_turn = active.view.turn_id;
+    for (const fields of [{}, {expected_turn:randomUUID()}]) {
+      const rid = randomUUID();
+      send('cancel', {session, rid, scope: 'turn', ...fields});
+      await after((f) => f.type === 'error' && f.delivery === 'rejected' && f.rid === rid);
+    }
     const cancelID = randomUUID();
-    send('cancel', {session, rid: cancelID, scope: 'turn'});
+    send('cancel', {session, rid: cancelID, scope: 'turn', expected_turn});
+    await after((f) => f.type === 'cancel.result' && f.rid === cancelID && f.turn_id === expected_turn && f.outcome === 'requested');
     await after((f) => f.type === 'error' && f.delivery === 'rejected' && f.rid === dropped);
     const terminal = await after(
       (f) => f.type === 'done' && f.rid === cancelID && f.status === 'interrupted'
@@ -804,13 +812,9 @@ test(
     nextTool = {name: 'write', arguments: JSON.stringify({path: 'never-written.txt', content: 'no'})};
     send('run', {session, rid: randomUUID(), text: 'Дождись разрешения перед перезапуском'});
     await interrupted((f) => f.type === 'question' && f.kind === 'permission');
-    send('cancel', {session, rid: cancelID, scope: 'turn'});
+    send('cancel', {session, rid: cancelID, scope: 'turn', expected_turn});
     await interrupted(
-      (f) =>
-        f.type === 'status' &&
-        f.rid === cancelID &&
-        f.cancel_result === 'interrupted' &&
-        f.cancel_turn === terminal.turn_id
+      (f) => f.type === 'cancel.result' && f.rid === cancelID && f.outcome === 'requested' && f.turn_id === terminal.turn_id
     );
     const nextModel = randomUUID();
     send('model.set', {session, rid: nextModel, model: 'fixture/fixture', effort: 'off'});

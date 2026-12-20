@@ -10,7 +10,7 @@ import { Type as Type2 } from "typebox";
 // package.json
 var package_default = {
   name: "bax-pi-agent",
-  version: "0.1.17",
+  version: "0.1.18",
   description: "Connect an open pi conversation to Бакс",
   type: "module",
   license: "Apache-2.0",
@@ -1734,27 +1734,32 @@ function extension_default(pi) {
         });
         return;
       case "cancel": {
-        const rid = f.rid ?? randomUUID5();
-        if (f.scope !== "turn" || !uuid.test(rid)) return reject("Нужны текущий ход и ID запроса отмены.");
+        const rid = f.rid;
+        if (f.scope !== "turn" || typeof rid !== "string" || !uuid.test(rid) || typeof f.expected_turn !== "string" || !f.expected_turn)
+          return reject("Нужны текущий ход и ID запроса отмены.");
         const last = ctx.sessionManager.getEntries().reverse().find(
           (e) => e.type === "custom" && e.customType === "bax.pi.cancel" && e.data?.rid === rid
         );
         if (last?.type === "custom") {
           const prior = last.data;
-          return respond("status", {
-            state: state(),
-            rid: f.rid,
-            cancel_turn: prior.run,
-            cancel_result: prior.phase === "requested" ? "unknown" : prior.phase
-          });
+          if (prior.run !== f.expected_turn) return reject("ID запроса относится к другому ходу.");
+          if (!["interrupted", "failed", "completed"].includes(prior.phase))
+            return respond("error", {
+              rid,
+              operation: "cancel",
+              delivery: "unknown",
+              code: "external_outcome_unknown",
+              message: "Исход прежнего запроса остановки не подтверждён."
+            });
+          return respond("cancel.result", { rid, turn_id: prior.run, outcome: "requested" });
         }
-        if (!runId || ctx.isIdle() || cancel || f.expected_turn && f.expected_turn !== runId)
+        if (!runId || ctx.isIdle() || cancel || f.expected_turn !== runId)
           return reject("Нет такого активного хода или остановка уже запрошена.");
         cancel = { rid, run: runId };
         pi.appendEntry("bax.pi.cancel", { ...cancel, phase: "requested" });
         live();
         ctx.abort();
-        return;
+        return respond("cancel.result", { rid, turn_id: f.expected_turn, outcome: "requested" });
       }
       case "context.get":
         stats();
