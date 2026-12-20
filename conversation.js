@@ -1,3 +1,4 @@
+import {randomUUID} from 'node:crypto';
 import {uuid} from './registration.js';
 import {nativePictures} from './pictures.js';
 import {mkdir, mkdtemp, writeFile} from 'node:fs/promises';
@@ -22,18 +23,17 @@ export const supports = [
   'skills.list',
   'session.status.get',
 ];
-export function legacyCollisions(entries) {
-  const seen = new Set(),
-    duplicates = new Set();
-  for (const entry of entries)
-    if (entry.type === 'message' && entry.message.role === 'assistant') {
-      const ts = entry.message.timestamp;
-      if (seen.has(ts)) duplicates.add(entry.id);
-      else seen.add(ts);
-    }
-  return duplicates;
+export function assistantMetadata(entries) {
+  const metadata = new Map();
+  for (const entry of entries) {
+    if (entry.type === 'custom' && entry.customType === 'bax.pi.assistant.meta' &&
+        typeof entry.id === 'string' && entry.id && typeof entry.data?.message_id === 'string' &&
+        entry.data.message_id) metadata.set(entry.id, entry.data);
+  }
+  return metadata;
 }
-export function message(entry, index, session, previous, duplicates) {
+export function message(entry, index, session, metadata) {
+  const entryID = typeof entry.id === 'string' && entry.id ? entry.id : randomUUID();
   if (
     entry.type === 'custom' &&
     entry.customType === 'bax.pi.update.notice' &&
@@ -41,7 +41,7 @@ export function message(entry, index, session, previous, duplicates) {
   )
     return {
       id: index + 1,
-      message_id: `pi:${session}:${entry.id}`,
+      message_id: `pi:${session}:${entryID}`,
       kind: 'event',
       created_at: entry.timestamp,
       text: entry.data,
@@ -56,7 +56,7 @@ export function message(entry, index, session, previous, duplicates) {
     if (text)
       return {
         id: index + 1,
-        message_id: `pi:${session}:${entry.id}`,
+        message_id: `pi:${session}:${entryID}`,
         kind: 'event',
         created_at: entry.timestamp,
         turn_id: entry.data.run,
@@ -74,24 +74,14 @@ export function message(entry, index, session, previous, duplicates) {
           .filter((p) => p.type === 'text')
           .map((p) => p.text)
           .join('\n');
-  const meta =
-    previous?.customType === 'bax.pi.assistant.meta' &&
-    previous.id === entry.parentId &&
-    m.role === 'assistant' &&
-    m.timestamp === previous.data?.timestamp
-      ? previous.data
-      : undefined;
-  const images = meta?.images?.length ? meta.images : nativePictures(parts, entry.id);
+  const meta = m.role === 'assistant' ? metadata?.get(entry.parentId) : undefined;
+  const images = meta?.images?.length ? meta.images : nativePictures(parts, entryID);
   const interrupted = m.role === 'assistant' && m.stopReason === 'aborted';
   if (!text && !images.length && !interrupted) return null;
   const kind = remote ? 'user' : m.role;
   return {
     id: index + 1,
-    message_id:
-      meta?.message_id ??
-      (kind === 'assistant' && !duplicates?.has(entry.id)
-        ? `pi:${session}:a:${m.timestamp}`
-        : `pi:${session}:${entry.id}`),
+    message_id: meta?.message_id ?? `pi:${session}:${entryID}`,
     kind,
     created_at: Number.isFinite(m.timestamp) ? new Date(m.timestamp).toISOString() : entry.timestamp,
     text: text || (interrupted ? 'Ответ прерван.' : 'Изображение'),
@@ -103,9 +93,9 @@ export function message(entry, index, session, previous, duplicates) {
 }
 export function page(entries, before, limit, session) {
   const result = [],
-    duplicates = legacyCollisions(entries);
+    metadata = assistantMetadata(entries);
   for (let i = Math.min(entries.length, (before || Infinity) - 1) - 1; i >= 0 && result.length < limit; i--) {
-    const row = message(entries[i], i, session, entries[i - 1], duplicates);
+    const row = message(entries[i], i, session, metadata);
     if (row) result.push(row);
   }
   return result.reverse();

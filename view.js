@@ -14,7 +14,8 @@ export class SessionView {
   observe(type, fields) {
     if (fields.history_rid) return;
     if (type === 'error' && !['subscribe', 'history'].includes(fields.operation)) {
-      const id = fields.rid || `${fields.operation ?? 'turn'}:${fields.turn_id ?? ''}:${fields.code}`;
+      const id = fields.rid || fields.error_id || (fields.turn_id
+        ? `${fields.operation ?? 'turn'}:${fields.turn_id}:${fields.code}` : randomUUID());
       if (!this.failures.has(id) && this.failures.size >= 32)
         this.failures.delete(this.failures.keys().next().value);
       this.failures.set(id, {

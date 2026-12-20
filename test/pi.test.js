@@ -88,6 +88,23 @@ test('colliding timestamps, compaction, interrupted message and a branch keep in
   assert.equal(rows.at(-1).message_id, stable);
   assert.equal(rows.at(-1).effort, 'low');
 });
+test('history uses entry and parent IDs, never the timestamp or adjacency', () => {
+  const session = randomUUID(), stable = randomUUID();
+  const entry = id => ({type:'message', id, message:{role:'assistant', content:'same', timestamp:33}});
+  const first = entry('first'), second = entry('second');
+  const pair = page([first, second], 0, 10, session);
+  assert.equal(pair[0].message_id, page([first], 0, 1, session)[0].message_id);
+  assert.equal(pair[1].message_id, page([second], 0, 1, session)[0].message_id);
+  assert.notEqual(pair[0].message_id, pair[1].message_id);
+  const marker = {type:'custom', customType:'bax.pi.assistant.meta', id:'meta',
+    data:{message_id:stable, turn_id:'t', timestamp:123}};
+  second.parentId = marker.id;
+  const rows = page([marker, first, second], 0, 10, session);
+  assert.equal(rows[1].message_id, stable);
+  assert.equal(rows[0].message_id, pair[0].message_id);
+  const anonymous = page([entry(undefined), entry(undefined)], 0, 10, session);
+  assert.notEqual(anonymous[0].message_id, anonymous[1].message_id);
+});
 test('invalid attachments reject the whole task', () => {
   const f = {text: 'Hello', rid: randomUUID()};
   assert.throws(() => taskContent({...f, attachments: [{mime: 'image/png', data: 'AA=='}]}));

@@ -7,7 +7,7 @@ import manifest from './package.json';
 import {Relay} from './relay.js';
 import {bindingFile, load, parseRegistration, projectBindings, save, uuid} from './registration.js';
 import {Voice} from './voice.js';
-import {legacyCollisions, materialize, message, page, supports, task, taskContent} from './conversation.js';
+import {assistantMetadata, materialize, message, page, supports, task, taskContent} from './conversation.js';
 import {files} from './project.js';
 import {PowerGuard} from './power.js';
 import {outputPictures} from './pictures.js';
@@ -218,9 +218,9 @@ export default function (pi: ExtensionAPI) {
     if (!link?.send) return;
     const entries = branch();
     if (cursor === entries.length) return;
-    const duplicates = legacyCollisions(entries);
+    const metadata = assistantMetadata(entries);
     for (let i = cursor; i < entries.length; i++) {
-      const row = message(entries[i], i, session, entries[i - 1], duplicates);
+      const row = message(entries[i], i, session, metadata);
       if (row) send('message', row);
     }
     cursor = entries.length;
@@ -1278,7 +1278,6 @@ export default function (pi: ExtensionAPI) {
     if (identity === owner)
       pi.appendEntry('bax.pi.assistant.meta', {
         ...meta,
-        timestamp: e.message.timestamp,
         ...(images.length && {images}),
       });
   });
@@ -1298,11 +1297,8 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on('message_update', (e) => {
     const d = e.assistantMessageEvent;
-    if (d.type === 'text_delta')
-      send('delta', {
-        ...(streaming ?? {message_id: `pi:${session}:a:${e.message.timestamp}`}),
-        chunk: d.delta,
-      });
+    // A delta without its start has no safe target. The final row still arrives via live().
+    if (d.type === 'text_delta' && streaming) send('delta', {...streaming, chunk: d.delta});
   });
   pi.on('turn_start', () => {
     reconcile();
