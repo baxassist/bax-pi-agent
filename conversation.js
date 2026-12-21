@@ -154,9 +154,14 @@ export function message(entry, index, session, {metadata, calls} = {}) {
 export function page(entries, before, limit, session) {
   const result = [],
     metadata = assistantMetadata(entries);
-  for (let i = Math.min(entries.length, (before || Infinity) - 1) - 1; i >= 0 && result.length < limit; i--) {
+  // A long tool sequence folds into one disclosure, not a page of dialogue.
+  // Keep the steps and their native cursors alongside the requested messages.
+  let dialogue = 0;
+  for (let i = Math.min(entries.length, (before || Infinity) - 1) - 1; i >= 0 && dialogue < limit; i--) {
     const row = message(entries[i], i, session, metadata);
-    if (row) result.push(row);
+    if (!row) continue;
+    result.push(row);
+    if (row.kind === 'user' || row.kind === 'assistant') dialogue++;
   }
   return result.reverse();
 }

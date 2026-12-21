@@ -10,7 +10,7 @@ import { Type as Type2 } from "typebox";
 // package.json
 var package_default = {
   name: "bax-pi-agent",
-  version: "0.1.19",
+  version: "0.1.20",
   description: "Connect an open pi conversation to Бакс",
   type: "module",
   license: "Apache-2.0",
@@ -553,9 +553,12 @@ function message(entry2, index, session, { metadata, calls } = {}) {
 }
 function page(entries, before, limit2, session) {
   const result = [], metadata = assistantMetadata(entries);
-  for (let i = Math.min(entries.length, (before || Infinity) - 1) - 1; i >= 0 && result.length < limit2; i--) {
+  let dialogue = 0;
+  for (let i = Math.min(entries.length, (before || Infinity) - 1) - 1; i >= 0 && dialogue < limit2; i--) {
     const row = message(entries[i], i, session, metadata);
-    if (row) result.push(row);
+    if (!row) continue;
+    result.push(row);
+    if (row.kind === "user" || row.kind === "assistant") dialogue++;
   }
   return result.reverse();
 }

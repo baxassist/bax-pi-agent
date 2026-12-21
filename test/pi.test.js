@@ -78,6 +78,30 @@ test('steps survive pagination by call ID without arguments, private paths or ou
   assert.deepEqual(page(entries,rows[2].id,2,'s'),rows.slice(0,2));
   assert.deepEqual(page([calls,calls,result('a','read')],0,10,'s'),[]);
 });
+test('history limits count conversation messages, not steps or notices', () => {
+  const entries = [];
+  for (let i = 0; i < 41; ++i) {
+    const role = i % 2 ? 'assistant' : 'user';
+    entries.push({type:'message', id:`m${i}`, message:{role,content:`Message ${i}`}});
+    const calls = Array.from({length:6}, (_,n)=>({type:'toolCall', id:`call-${i}-${n}`, name:'read', arguments:{path:'App.swift'}}));
+    entries.push({type:'message',id:`calls${i}`,message:{role:'assistant',content:calls}});
+    for (const call of calls) entries.push({type:'message',id:`result-${call.id}`,
+      message:{role:'toolResult',toolCallId:call.id,toolName:call.name,isError:false,content:'PRIVATE'}});
+  }
+  entries.push({type:'custom',customType:'bax.pi.update.notice',id:'notice',data:'Updated'});
+  const tail = page(entries,0,20,'s');
+  const dialog = rows => rows.filter(r=>['user','assistant'].includes(r.kind));
+  assert.equal(dialog(tail).length,20);
+  assert.equal(tail[0].text,'Message 21');
+  assert.equal(tail.filter(r=>r.kind==='tool').length,120);
+  const older = page(entries,tail[0].id,30,'s');
+  assert.equal(dialog(older).length,21);
+  const all = [...older,...tail];
+  assert.equal(all.length,41*7+1);
+  assert.equal(new Set(all.map(r=>r.message_id)).size,all.length);
+  assert.deepEqual(page(entries,older[0].id,20,'s'),[]);
+  assert.ok(!JSON.stringify(all).includes('PRIVATE'));
+});
 test('colliding timestamps, compaction, interrupted message and a branch keep independent IDs', () => {
   const session = randomUUID(),
     ts = 1730000000000;
