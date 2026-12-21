@@ -10,6 +10,7 @@ export const supports = [
   'history',
   'history.done',
   'run',
+  'run.next',
   'answer',
   'cancel',
   'context.get',

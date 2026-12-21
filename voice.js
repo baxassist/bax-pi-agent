@@ -1,6 +1,5 @@
 // The relay's job UUID is not a turn ID. Only a native pi message-start can
 // bind a client to an execution. Persist that binding in the native branch.
-import {randomUUID} from 'node:crypto';
 import {uuid} from './registration.js';
 const entry = 'bax.pi.voice';
 export class Voice {
@@ -36,7 +35,8 @@ export class Voice {
     if (prior?.status === 'queued') this.record({...prior, status: 'failed'});
   }
   /** @param {string} client_id @param {string} [turn_id] */
-  start(client_id, turn_id = randomUUID()) {
+  start(client_id, turn_id) {
+    if (typeof turn_id !== 'string' || !turn_id.trim()) return;
     const prior = this.jobs.get(client_id);
     if (prior?.status !== 'queued') return;
     const job = {...prior, status: 'inProgress', turn_id};

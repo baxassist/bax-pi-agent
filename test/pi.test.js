@@ -263,12 +263,14 @@ test(
       received = [],
       requests = [];
     let nextTool, holdChoice = false, releaseChoice, refuseNext = false;
+    let holdSummary;
     const finishFirst = Promise.withResolvers();
     t.after(() => finishFirst.resolve());
     const http = createServer(async (req, res) => {
       const chunks = [];
       for await (const part of req) chunks.push(part);
       requests.push(JSON.parse(Buffer.concat(chunks)));
+      if (holdSummary) await holdSummary.promise;
       if (refuseNext) {
         refuseNext = false; // Historical text in a later summary is not another failure.
         res.writeHead(400, {'Content-Type': 'application/json'});
@@ -461,6 +463,12 @@ test(
       const disposition = await wait((f) => f.rid === id && ['run.queued', 'error', 'run.received'].includes(f.type));
       assert.equal(disposition.type, 'run.queued', 'settling is a queue, not a validation error or a native receipt');
     }
+    const boundaryVoice = randomUUID(), boundaryClient = randomUUID();
+    const voiceFrame = {session, rid:boundaryVoice, client_id:boundaryClient, voice_job_id:boundaryVoice, text:'На границе голосом'};
+    send('run', voiceFrame);
+    const result = await wait(f => f.rid === boundaryVoice && ['voice.queued','error','voice.accepted'].includes(f.type));
+    assert.equal(result.type, 'voice.queued', JSON.stringify(result));
+    send('run', voiceFrame);
     const replayStart = received.length;
     send('run', {rid: followups[0], session, text: texts[0]});
     await wait((f, index) => index >= replayStart && f.rid === followups[0] && f.type === 'run.queued');
@@ -471,8 +479,10 @@ test(
     assert.equal(requests.length, 1, 'a queued receipt does not claim that pi ran the message');
     await writeFile(release, '');
     for (const id of followups) await wait((f) => f.type === 'run.received' && f.rid === id);
-    await wait((f) => f.type === 'done' && received.filter((x) => x.type === 'done').length === 3);
-    assert.equal(requests.length, 3);
+    const boundaryStart = await wait(f => f.rid === boundaryVoice && f.type === 'voice.accepted');
+    await wait(f => f.type === 'done' && f.turn_id === boundaryStart.turn_id);
+    assert.equal(received.filter(f => f.type === 'voice.accepted' && f.rid === boundaryVoice).length, 1);
+    assert.equal(requests.length, 4);
     assert.ok(!received.some((f) => followups.includes(f.rid) && f.type === 'error'));
     assert.ok(JSON.stringify(requests[0].messages).includes('Test request'));
     const final = await wait((f) => f.type === 'message' && f.kind === 'assistant');
@@ -491,9 +501,9 @@ test(
     await wait((f) => f.type === 'history.done' && f.history_rid === 'history');
     assert.deepEqual(
       received.filter((f) => f.history_rid === 'history' && f.type === 'message').map((f) => f.text),
-      ['Test request', 'Ответ стенда', texts[0], 'Ответ стенда', texts[1], 'Ответ стенда']
+      ['Test request', 'Ответ стенда', texts[0], 'Ответ стенда', texts[1], 'Ответ стенда', voiceFrame.text, 'Ответ стенда']
     );
-    assert.equal(requests.length, 3);
+    assert.equal(requests.length, 4);
     const replay = received.slice(contextStart).filter(f => f.type === 'message' && f.history_rid === 'history' && f.message_id === final.message_id);
     assert.deepEqual(replay.map(f => [f.text, f.id]), [[final.text, final.id]]);
     const snapshot = received.slice(contextStart).find(f => f.type === 'stats' && f.session === session);
@@ -524,7 +534,7 @@ test(
     const status = await wait((f) => f.type === 'voice.status' && f.rid === 'lookup');
     assert.equal(status.status, 'completed');
     assert.equal(status.turn_id, accepted.turn_id);
-    assert.equal(requests.length, 4);
+    assert.equal(requests.length, 5);
     send('voice.status', {session, rid: 'other', client_id: randomUUID(), turn_id: accepted.turn_id});
     assert.equal((await wait((f) => f.rid === 'other')).status, 'unknown');
     holdChoice = true;
@@ -606,7 +616,8 @@ test(
       rid: queued,
       voice_job_id: queued,
       client_id: queuedClient,
-      text: '/bax-next Отдельная задача',
+      intent: 'next', expected_turn: (await here(f => f.view?.turn_id)).view.turn_id,
+      text: 'Отдельная задача',
       attachments: [{mime: 'image/png', data: image}],
     });
     send('run', {
@@ -843,7 +854,7 @@ test(
       rid: lost,
       voice_job_id: lost,
       client_id: lostClient,
-      text: '/bax-next Незавершённая доставка',
+      text: 'Незавершённая доставка',
     };
     send('run', lostFrame);
     await interrupted((f) => f.type === 'voice.queued' && f.rid === lost);
@@ -966,8 +977,19 @@ test(
     send('session.compact', {session, rid:wrong, expected_session:randomUUID()});
     await reopened(f => f.type === 'error' && f.rid === wrong && f.operation === 'session.compact');
     assert.equal(requests.length, count);
+    holdSummary = Promise.withResolvers();
     const pending = await control('session.compact', 'context.history', {expected_session:session});
     assert.equal(pending.compacting, true);
+    const during = {rid:randomUUID(), session, text:'Не терять при сжатии', attachments:[{mime:'image/png', data:image}]};
+    try {
+      send('run', during);
+      const disposition = await reopened(f => f.rid === during.rid && ['run.queued','error','run.received'].includes(f.type));
+      assert.equal(disposition.type, 'run.queued', JSON.stringify(disposition));
+      send('run', during);
+      send('run', {...during, intent:'next', expected_turn:randomUUID()});
+      await reopened(f => f.rid === during.rid && f.code === 'idempotency_conflict');
+      assert.ok(!received.some(f => f.type === 'run.received' && f.rid === during.rid));
+    } finally { holdSummary.resolve(); }
     const finished = await reopened(f => f.type === 'context.history' && f.rid === pending.rid && f.compacting === false);
     assert.equal(finished.error, undefined, `compaction failed after ${requests.length-count} synthetic provider requests`);
     assert.equal(finished.items.length, journal.items.length + 1);
@@ -975,6 +997,10 @@ test(
     assert.ok(latest.id && !journal.items.some(item => item.id === latest.id));
     const refreshed = await control('context.get', 'context.history', {expected_session:session});
     assert.deepEqual(refreshed.items, finished.items);
+    await reopened(f => f.type === 'run.received' && f.rid === during.rid);
+    await reopened(f => f.type === 'message' && f.kind === 'user' && f.rid === during.rid);
+    await reopened(f => f.type === 'done' && f.status === 'completed');
+    assert.equal(received.filter(f => f.type === 'run.received' && f.rid === during.rid).length, 1);
     assert.ok(requests.length > count);
   }
 );

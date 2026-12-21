@@ -253,7 +253,7 @@ export default function (pi: ExtensionAPI) {
         supports: capabilities(),
         run: runId,
         queued: [...pending],
-        canRun: !changingModel && !compacting && pending.size < 32,
+        canRun: pending.size < 32,
       },
       force
     );
@@ -403,7 +403,7 @@ export default function (pi: ExtensionAPI) {
   let cancel: {rid: string; run: string} | undefined;
   let runId = '',
     branchEpoch = 0;
-  const nextPrefix = /^\/bax-next(?:\s+|$)/;
+  let settling = false;
   type Mail = {
     rid: string;
     content: any;
@@ -484,7 +484,7 @@ export default function (pi: ExtensionAPI) {
     }, 250).unref();
   }
   function drainLater() {
-    if (!ctx.isIdle() || runId || changingModel || compacting) return;
+    if (!ctx.isIdle() || runId || settling || changingModel || compacting || ctx.hasPendingMessages()) return;
     for (const next of later.values()) {
       later.delete(next.rid);
       if (next.model !== modelID(ctx.model)) {
@@ -502,9 +502,14 @@ export default function (pi: ExtensionAPI) {
       }
     }
   }
-  function closeRun() {
+  function closeRun(completed = false) {
     reconcile();
-    for (const m of corrections.values()) discard(m);
+    for (const m of corrections.values()) {
+      // A regular message may arrive after the final turn_end hook. Only move
+      // mail never handed to pi. Answers and aborted turns cannot be retargeted.
+      if (completed && !m.answer && !m.proposed) later.set(m.rid, m);
+      else discard(m);
+    }
     corrections.clear();
     runId = '';
   }
@@ -626,10 +631,13 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       case 'run': {
-        const next = typeof f.text === 'string' && nextPrefix.test(f.text);
+        const next = f.intent === 'next';
+        if (('intent' in f || 'expected_turn' in f) &&
+            (!next || typeof f.expected_turn !== 'string' || !f.expected_turn.trim()))
+          return reject('Нужны способ отправки и идентификатор хода.');
         let content;
         try {
-          content = taskContent(next ? {...f, text: f.text.replace(nextPrefix, '')} : f);
+          content = taskContent(f);
         } catch (e) {
           return reject(problem(e));
         }
@@ -643,6 +651,7 @@ export default function (pi: ExtensionAPI) {
               f.rid,
               f.client_id ?? f.rid,
               f.voice_job_id ?? null,
+              ...(next ? [f.intent, f.expected_turn] : []),
               f.text,
               (f.attachments ?? []).map((a: {mime: string; data: string; name?: string}) => [
                 a.mime,
@@ -704,14 +713,13 @@ export default function (pi: ExtensionAPI) {
         }
         if (!ctx.model) return reject('Сначала выберите модель в pi.');
         if (pending.size >= 32) return reject('Очередь pi заполнена.');
+        if (next && f.expected_turn !== runId) return reject('Ход изменился. Проверьте разговор.');
         const target = runId,
-          model = modelID(ctx.model),
+          model = (changingModel || next || !target ? pendingChoice()?.model : undefined) ?? modelID(ctx.model),
           epoch = branchEpoch;
         const size =
           Buffer.byteLength(f.text) +
           (f.attachments ?? []).reduce((sum: number, a: {data: string}) => sum + a.data.length, 0);
-        if (changingModel || compacting || (f.voice_job_id && !target && !ctx.isIdle()))
-          return reject('pi заканчивает операцию. Сообщение не отправлено.', 'turn_transition');
         if (f.voice_job_id) {
           try {
             if (!voice.admit(f)) return;
@@ -746,18 +754,17 @@ export default function (pi: ExtensionAPI) {
             size,
           };
           if (
-            (target && target !== runId) ||
             epoch !== branchEpoch ||
-            model !== modelID(ctx.model) ||
-            changingModel || compacting ||
-            (mail.client && !target && !ctx.isIdle())
+            (target && target !== runId && !next && (cancel || failed || ctx.signal?.aborted)) ||
+            (model !== modelID(ctx.model) && model !== pendingChoice()?.model)
           )
             return discard(mail);
-          if (target || !ctx.isIdle() || runId || later.size) {
+          const transition = changingModel || compacting || settling || target !== runId;
+          if (transition || target || !ctx.isIdle() || runId || later.size || ctx.hasPendingMessages()) {
             if (!canHold(size)) return discard(mail, 'Очередь вложений заполнена. Сообщение не отправлено.');
             // No active target at admission: this is a new task, not a late correction.
             // pi starts it on the first safe boundary of the same session and model.
-            const separate = next || !target;
+            const separate = next || !target || transition;
             (separate ? later : corrections).set(mail.rid, mail);
             queued(mail);
             pushView();
@@ -995,6 +1002,7 @@ export default function (pi: ExtensionAPI) {
     viewEnabled = false;
     view = new SessionView();
     cancel = undefined;
+    settling = false;
     closeRun();
     for (const m of later.values()) discard(m);
     later.clear();
@@ -1371,7 +1379,10 @@ export default function (pi: ExtensionAPI) {
     }
     if (drafts.length) return {entries: [...e.entries, ...drafts], continue: true};
   });
-  pi.on('agent_end', closeRun);
+  pi.on('agent_end', () => {
+    settling = true;
+    closeRun(!failed && !cancel && !ctx.signal?.aborted);
+  });
   pi.on('agent_settled', async (e) => {
     live();
     const status = e.aborted ? 'interrupted' : failed ? 'failed' : 'completed';
@@ -1392,7 +1403,9 @@ export default function (pi: ExtensionAPI) {
     send('status', {state: 'ready'});
     stats();
     if (pendingChoice()) send('model.settings', modelSettings(undefined, await applyChoice()));
+    settling = false;
     drainLater();
+    wakeLater();
     updater.schedule(ctx);
   });
   pi.on('session_compact', stats);
