@@ -262,21 +262,15 @@ test(
       rid = randomUUID(),
       received = [],
       requests = [];
-    let nextTool, holdChoice = false, releaseChoice;
+    let nextTool, holdChoice = false, releaseChoice, refuseNext = false;
     const finishFirst = Promise.withResolvers();
     t.after(() => finishFirst.resolve());
     const http = createServer(async (req, res) => {
       const chunks = [];
       for await (const part of req) chunks.push(part);
       requests.push(JSON.parse(Buffer.concat(chunks)));
-      if (
-        JSON.stringify(
-          requests
-            .at(-1)
-            .messages.filter((m) => m.role === 'user')
-            .at(-1)
-        ).includes('Стенд: отказ провайдера')
-      ) {
+      if (refuseNext) {
+        refuseNext = false; // Historical text in a later summary is not another failure.
         res.writeHead(400, {'Content-Type': 'application/json'});
         res.end(JSON.stringify({error: {message: 'fixture rejection', type: 'invalid_request_error'}}));
         return;
@@ -729,6 +723,7 @@ test(
     assert.ok(!received.some((f) => f.type === 'voice.accepted' && f.rid === dropped));
     assert.ok(!JSON.stringify(requests).includes(cfg.secret));
     const failure = fresh(received.length);
+    refuseNext = true;
     send('run', {session, rid: randomUUID(), text: 'Стенд: отказ провайдера'});
     await failure((f) => f.type === 'done' && f.status === 'failed');
     const rx = randomUUID();
@@ -840,6 +835,9 @@ test(
       assert.equal(row.source, source);
       assert.equal(row.text, text);
     }
+    const deniedCompact = randomUUID();
+    send('session.compact', {session, expected_session: session, rid: deniedCompact});
+    await interrupted(f => f.type === 'error' && f.rid === deniedCompact && f.operation === 'session.compact');
     const lostFrame = {
       session,
       rid: lost,
@@ -885,6 +883,13 @@ test(
     }
     const reopened = fresh(received.length),
       count = requests.length;
+    // Leave enough old turns in this short synthetic session to summarize.
+    const settingsPath = join(config, 'settings.json');
+    const currentSettings = await readFile(settingsPath, 'utf8').then(JSON.parse, error => {
+      if (error.code !== 'ENOENT') throw error;
+      return {};
+    });
+    await writeFile(settingsPath, JSON.stringify({...currentSettings, compaction:{keepRecentTokens:64}}));
     child = launch(true);
     exit = once(child, 'exit');
     child.stdout.resume();
@@ -939,5 +944,37 @@ test(
         ).length,
         1
       );
+    // The restarted SDK, not a mock controller: reads are scoped, non-generative,
+    // and a manual compaction must leave a new native journal entry.
+    const control = async (type, response, fields = {}) => {
+      const rid = randomUUID();
+      send(type, {session, rid, ...fields});
+      const result = await reopened(f => f.rid === rid && [response, 'error'].includes(f.type));
+      assert.equal(result.type, response);
+      assert.equal(result.session, session);
+      return result;
+    };
+    const files = await control('files.list', 'files');
+    assert.ok(files.paths.includes('notes.md'));
+    const skills = await control('skills.list', 'skills');
+    assert.deepEqual(skills.skills, []); // --no-skills
+    const journal = await control('context.get', 'context.history', {expected_session:session});
+    assert.equal(journal.available, true);
+    assert.equal(journal.compacting, false);
+    assert.ok(Array.isArray(journal.items));
+    const wrong = randomUUID();
+    send('session.compact', {session, rid:wrong, expected_session:randomUUID()});
+    await reopened(f => f.type === 'error' && f.rid === wrong && f.operation === 'session.compact');
+    assert.equal(requests.length, count);
+    const pending = await control('session.compact', 'context.history', {expected_session:session});
+    assert.equal(pending.compacting, true);
+    const finished = await reopened(f => f.type === 'context.history' && f.rid === pending.rid && f.compacting === false);
+    assert.equal(finished.error, undefined, `compaction failed after ${requests.length-count} synthetic provider requests`);
+    assert.equal(finished.items.length, journal.items.length + 1);
+    const latest = finished.items.at(-1);
+    assert.ok(latest.id && !journal.items.some(item => item.id === latest.id));
+    const refreshed = await control('context.get', 'context.history', {expected_session:session});
+    assert.deepEqual(refreshed.items, finished.items);
+    assert.ok(requests.length > count);
   }
 );
