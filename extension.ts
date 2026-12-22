@@ -523,6 +523,7 @@ export default function (pi: ExtensionAPI) {
     };
     const reject = (text: string, code = 'validation_error') =>
       respond('error', {
+        ...(['session.rename','session.select','session.close'].includes(f.type) && typeof f.session === 'string' && {session:f.session}),
         rid: f.rid,
         operation: f.type,
         question_id: f.question_id,
@@ -567,11 +568,12 @@ export default function (pi: ExtensionAPI) {
     }
     switch (f.type) {
       case 'sessions.list': {
-        if (!directConfig || (f.rid !== undefined && !uuid.test(f.rid))) return reject('Каталог сессий недоступен.');
+        if (!directConfig || (f.rid !== undefined && (typeof f.rid !== 'string' || !uuid.test(f.rid)))) return reject('Каталог сессий недоступен.');
+        if (typeof f.archived !== 'boolean') return reject('Не указан вид списка сессий.');
+        if (f.cursor !== undefined && (typeof f.cursor !== 'string' || !/^[1-9]\d*$/.test(f.cursor))) return reject('Курсор списка сессий неверен.');
         try {
-          const archived = f.archived === true;
+          const archived = f.archived;
           const rows = await sessionItems(archived);
-          if (f.cursor != null && (typeof f.cursor !== 'string' || !/^\d+$/.test(f.cursor))) return reject('Курсор списка сессий неверен.');
           const offset = Number(f.cursor ?? 0);
           if (!Number.isSafeInteger(offset) || offset < 0 || offset > rows.length) return reject('Курсор списка сессий неверен.');
           const items = rows.slice(offset, offset + 50);

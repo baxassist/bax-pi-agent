@@ -224,7 +224,7 @@ test(
     createInterface({input:child.stdout}).on('line',line=>{const event=JSON.parse(line);rpcEvents.push(event);if(event.type==='extension_ui_request') child.stdin.write(JSON.stringify({type:'extension_ui_response',id:event.id,value:event.options?.[0]})+'\n');});
     const wait = async fn => { for(let i=0;i<500;i++){const value=frames.find(fn);if(value)return value;if(child.exitCode!==null)break;await delay(20);} assert.fail('Missing relay frame: '+frames.map(f=>f.type).join(',')+'; errors='+JSON.stringify(frames.filter(f=>f.type==='error'))+'; rpc='+JSON.stringify(rpcEvents)+'; stderr='+stderr.join('').slice(-1800)); };
     await wait(f=>f.type==='session.changed'&&f.session===oldSession);
-    const listRid=randomUUID(); peer.send(JSON.stringify({v:1,type:'sessions.list',session:oldSession,rid:listRid}));
+    const listRid=randomUUID(); peer.send(JSON.stringify({v:1,type:'sessions.list',archived:false,session:oldSession,rid:listRid}));
     const original=await wait(f=>f.type==='sessions'&&f.rid===listRid);
     assert.deepEqual(original.items.map(item=>item.session),[oldSession]);
     peer.send(JSON.stringify({v:1,type:'sessions.list',archived:false}));
@@ -239,7 +239,7 @@ test(
     const emptyRid=randomUUID(); peer.send(JSON.stringify({v:1,type:'history',session:changed.session,rid:emptyRid}));
     await wait(f=>f.type==='history.done'&&f.history_rid===emptyRid);
     assert.equal(frames.filter(f=>f.type==='message'&&f.history_rid===emptyRid).length,0);
-    const listAgain=randomUUID(); peer.send(JSON.stringify({v:1,type:'sessions.list',session:changed.session,rid:listAgain}));
+    const listAgain=randomUUID(); peer.send(JSON.stringify({v:1,type:'sessions.list',archived:false,session:changed.session,rid:listAgain}));
     const rows=await wait(f=>f.type==='sessions'&&f.rid===listAgain);
     assert.deepEqual(new Set(rows.items.map(item=>item.session)),new Set([oldSession,changed.session]));
     const returnRid=randomUUID(); peer.send(JSON.stringify({v:1,type:'session.select',session:oldSession,expected_session:changed.session,rid:returnRid}));
@@ -255,19 +255,26 @@ test(
       return frame;
     }
     const target = {session:changed.session};
-    const listed = await command('sessions.list');
+    const listed = await command('sessions.list',{archived:false});
     assert.ok(listed.items.some(row=>row.session===changed.session),'empty conversation survives leaving it');
-    await command('session.rename',{...target,title:'Заметки',expected_session:changed.session},'error');
+    const refused=await command('session.rename',{...target,title:'Заметки',expected_session:changed.session},'error');
+    assert.equal(refused.session,target.session);
+    assert.equal(refused.operation,'session.rename');
+    for (const invalid of [{},{archived:null},{archived:0},{archived:'false'},{archived:false,cursor:null},{archived:false,cursor:'0'}]) {
+      const failure=await command('sessions.list',invalid,'error');
+      assert.equal(failure.operation,'sessions.list');
+    }
     await command('session.rename',{session:randomUUID(),title:'Чужая'},'error');
     await command('session.rename',{...target,title:'я'.repeat(101)},'error');
     await command('session.rename',{...target,title:'не\nстрока'},'error');
     const renamed = await command('session.rename',{...target,title:'Заметки'},'session.renamed');
     assert.equal(renamed.session,changed.session);
     assert.equal(renamed.title,'Заметки');
-    assert.equal((await command('sessions.list',{cursor:'1'})).items.length,1);
+    const more=await command('sessions.list',{archived:false,cursor:'1'});
+    assert.equal(more.items.length,1);assert.equal(more.append,true);
     await command('session.close',{session:oldSession},'error');
     await command('session.close',target,'session.changed');
-    assert.deepEqual((await command('sessions.list')).items.map(row=>row.session),[oldSession]);
+    assert.deepEqual((await command('sessions.list',{archived:false})).items.map(row=>row.session),[oldSession]);
     const archived = await command('sessions.list',{archived:true});
     assert.equal(archived.archived,true);
     assert.deepEqual(archived.items.map(row=>row.title),['Заметки']);
