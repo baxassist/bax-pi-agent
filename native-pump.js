@@ -10,12 +10,14 @@ export function nativePump(
   isIdle,
   uploadDirectory,
   onError,
-  creationEnabled
+  creationEnabled,
+  currentView
 ) {
   let closed = false,
     running = false,
     again = false,
-    offered = false;
+    offered = false,
+    completedTurn;
   const session = manager.getSessionId();
   const current = () => !closed && worker.isCurrent() && session === manager.getSessionId();
   async function cycle() {
@@ -28,7 +30,11 @@ export function nativePump(
       const r = await verifiedRoute();
       return current() && r && ['session', 'branch', 'executor', 'turn'].every((k) => r[k] === route[k]);
     };
-    await worker.report({...route, ...(await creationEnabled?.())});
+    const abilities = await creationEnabled?.();
+    if (!(await same())) return;
+    const completed = route.turn === null ? completedTurn : undefined;
+    completedTurn = undefined;
+    await worker.report({...route, ...abilities, completedTurn: completed, view: currentView?.()});
     if (!(await same())) return;
     await reconcileNative(manager, worker, same);
     if (!(await same()) || offered || !isIdle() || route.turn !== null) return;
@@ -57,7 +63,8 @@ export function nativePump(
   }
   return {
     wake,
-    settled() {
+    settled(completed) {
+      completedTurn = completed;
       offered = false;
       return wake();
     },

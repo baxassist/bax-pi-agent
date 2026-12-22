@@ -67,12 +67,20 @@ export class ProjectOwner {
   }
   // executor is an opaque local account/provider/model identity, NOT a provider token or a
   // model name. Null means identities cannot be compared: never make an old payload runnable.
-  report(lease, {branch, executor, turn}) {
+  outstanding(lease) {
     this.#verify(lease);
+    return this.#queue.outstanding(lease.session);
+  }
+  report(lease, {branch, executor, turn, completedTurn}) {
+    this.#verify(lease);
+    const completed = turn === null && lease.turn && lease.turn === completedTurn &&
+      lease.route?.branch === branch && lease.route?.executor === executor ? lease.turn : undefined;
     lease.route = null;
+    if (turn !== null && (typeof turn !== 'string' || !turn.trim() || turn.length > 512))
+      throw Error('Invalid active turn');
     let rejected = [];
     if (executor && branch) {
-      rejected = this.#queue.retainVerified(lease.session, branch, executor, turn);
+      rejected = this.#queue.retainVerified(lease.session, branch, executor, turn, completed);
       lease.route = {session: lease.session, branch, executor};
     }
     lease.turn = turn;
@@ -96,7 +104,8 @@ export class ProjectOwner {
     if (kind === 'correction' && !lease.turn) return 'no_current_turn';
     return this.#queue.enqueue(
       {...lease.route, kind, turn: kind === 'correction' ? lease.turn : null},
-      payload
+      payload,
+      lease.turn
     );
   }
   // The actual worker pulls only at a safe pi boundary. A foreground switch does not
@@ -130,6 +139,17 @@ export class ProjectOwner {
     const ok = this.#queue.settle(address, client, digest, outcome, proof);
     if (ok) lease.voiceClaims.delete(client);
     return ok;
+  }
+  echo(lease, fields) {
+    this.#verify(lease);
+    if (!Object.hasOwn(fields, 'queueWitness')) return fields;
+    const {queueWitness, rid: _ignored, ...row} = fields;
+    if (row.kind !== 'user' || !queueWitness) return row;
+    const {client, verifier} = queueWitness;
+    const state = this.#queue.echoState(lease.session, client, verifier);
+    // While pi has only the in-memory message, keep the client's pending row.
+    if (state === 'uncertain') return null;
+    return state === 'accepted' ? {...row, rid: client} : row;
   }
   voiceBinding(session, client) {
     return this.#queue.voiceBinding(session, client);

@@ -1,16 +1,17 @@
+import {randomUUID} from 'node:crypto';
+import {payloadDigest} from './queue-payload.js';
 import {uuid} from './registration.js';
 import {nativePictures} from './pictures.js';
 import {mkdir, mkdtemp, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 
 export const task = 'bax.pi.task';
-export const nextPrefix = /^\/bax-next(?:\s+|$)/;
-export const deliveredText = (text) => (typeof text === 'string' ? text.replace(nextPrefix, '') : text);
 export const supports = [
   'subscribe',
   'history',
   'history.done',
   'run',
+  'run.next',
   'answer',
   'cancel',
   'context.get',
@@ -24,18 +25,75 @@ export const supports = [
   'skills.list',
   'session.status.get',
 ];
-export function legacyCollisions(entries) {
-  const seen = new Set(),
-    duplicates = new Set();
-  for (const entry of entries)
-    if (entry.type === 'message' && entry.message.role === 'assistant') {
-      const ts = entry.message.timestamp;
-      if (seen.has(ts)) duplicates.add(entry.id);
-      else seen.add(ts);
-    }
-  return duplicates;
+// Neither tool arguments nor tool output are conversation text. Export only
+// a known action, a source basename or a recognized command prefix.
+const actions = new Map(Object.entries({
+  read: 'Чтение', edit: 'Изменение', write: 'Запись', grep: 'Поиск', find: 'Поиск файлов',
+  ls: 'Список файлов', bash: 'Команда', bax_ask: 'Вопрос', bax_status: 'Проверка связи',
+  bax_publish: 'Публикация в Поток', bax_resolve_question: 'Закрытие вопроса', bax_update: 'Обновление плагина',
+}));
+export function toolStep(id, tool, args) {
+  if (typeof id !== 'string' || !id || !actions.has(tool)) return;
+  const step = {id, tool};
+  if (['read','edit','write','grep'].includes(tool) && typeof args?.path === 'string') {
+    const name = args.path.split(/[\\/]/).at(-1);
+    if (/^[A-Za-z0-9_][A-Za-z0-9_.+-]{0,70}\.(?:swift|py|js|ts|mjs|md|css|html|sh|rs|go)$/.test(name))
+      step.file = name;
+  }
+  if (tool === 'bash' && typeof args?.command === 'string') {
+    const cmd = /^(git (?:status|diff|log|fetch|push|commit|add)|npm (?:test|run build)|rg|ls|find|pytest|xcodebuild|scripts\/unittest\.sh)(?=\s|$)/.exec(args.command);
+    if (cmd) step.command = cmd[1];
+  }
+  return step;
 }
-export function message(entry, index, session, previous, duplicates) {
+export function assistantMetadata(entries) {
+  const metadata = new Map(), calls = new Map();
+  for (const entry of entries) {
+    if (entry.type === 'message' && entry.message?.role === 'assistant' && Array.isArray(entry.message.content)) {
+      for (const part of entry.message.content) {
+        if (part.type !== 'toolCall' || typeof part.id !== 'string' || !part.id) continue;
+        calls.set(part.id, calls.has(part.id) ? null : toolStep(part.id, part.name, part.arguments));
+      }
+    }
+    if (entry.type === 'custom' && entry.customType === 'bax.pi.assistant.meta' &&
+        typeof entry.id === 'string' && entry.id && typeof entry.data?.message_id === 'string' &&
+        entry.data.message_id) metadata.set(entry.id, entry.data);
+  }
+  return {metadata, calls};
+}
+// A closed question alone is not proof: it may have been dismissed manually.
+// First bind the exact question and native entry by ID on the selected branch.
+// Only then check that the immutable choice matches the already delivered body.
+export function deliveredChoice(entries, id, option) {
+  const cards = [], parts = [], messages = [];
+  for (const e of entries) {
+    if (e.type === 'custom_message' && e.customType === task && e.details?.answer === id) messages.push(e);
+    if (e.type !== 'custom') continue;
+    if (e.customType === 'bax.pi.question' && e.data?.question_id === id) cards.push(e.data);
+    if (e.customType === 'bax.pi.group' && Array.isArray(e.data))
+      cards.push(...e.data.filter(q => q?.question_id === id));
+    if (e.customType === 'bax.pi.group.answer' && e.data?.id) parts.push(e.data);
+  }
+  if (cards.length !== 1) return false;
+  const q = cards[0], content = `${q.text}\nОтвет: ${option}`;
+  const own = parts.filter(p => p.id === id);
+  if (own.length) return !!q.group_id && own.length === 1 && own[0].group === q.group_id &&
+    own[0].content === content && !messages.length;
+  if (messages.length !== 1) return false;
+  if (!q.group_id) return messages[0].content === content;
+  const previous = parts.filter(p => p.group === q.group_id);
+  const body = [...previous, {index: q.index, content}].sort((a, b) => a.index - b.index).map(p => p.content).join('\n\n');
+  return messages[0].content === body;
+}
+
+// Local IPC only. Never serialize the witness on a direct or read-only connection.
+const witnesses = new WeakMap();
+export function workerMessage(row) {
+  const queueWitness = witnesses.get(row);
+  return queueWitness ? {...row, queueWitness} : row;
+}
+export function message(entry, index, session, {metadata, calls} = {}) {
+  const entryID = typeof entry.id === 'string' && entry.id ? entry.id : randomUUID();
   if (
     entry.type === 'custom' &&
     entry.customType === 'bax.pi.update.notice' &&
@@ -43,7 +101,7 @@ export function message(entry, index, session, previous, duplicates) {
   )
     return {
       id: index + 1,
-      message_id: `pi:${session}:${entry.id}`,
+      message_id: `pi:${session}:${entryID}`,
       kind: 'event',
       created_at: entry.timestamp,
       text: entry.data,
@@ -58,7 +116,7 @@ export function message(entry, index, session, previous, duplicates) {
     if (text)
       return {
         id: index + 1,
-        message_id: `pi:${session}:${entry.id}`,
+        message_id: `pi:${session}:${entryID}`,
         kind: 'event',
         created_at: entry.timestamp,
         turn_id: entry.data.run,
@@ -67,6 +125,13 @@ export function message(entry, index, session, previous, duplicates) {
   }
   const remote = entry.type === 'custom_message' && entry.customType === task;
   const m = remote ? entry : entry.type === 'message' ? entry.message : null;
+  if (m?.role === 'toolResult') {
+    const step = calls?.get(m.toolCallId);
+    if (!step || step.tool !== m.toolName || typeof m.isError !== 'boolean') return null;
+    const detail = step.file ?? step.command;
+    const text = (m.isError ? 'Ошибка: ' : '') + actions.get(step.tool) + (detail ? ` · ${detail}` : '');
+    return {id:index+1, message_id:`pi:${session}:${entryID}`, kind:'tool', text, created_at:entry.timestamp};
+  }
   if (!m || (!remote && !['assistant', 'user'].includes(m.role))) return null;
   const parts = Array.isArray(m.content) ? m.content : [];
   const text =
@@ -76,24 +141,14 @@ export function message(entry, index, session, previous, duplicates) {
           .filter((p) => p.type === 'text')
           .map((p) => p.text)
           .join('\n');
-  const meta =
-    previous?.customType === 'bax.pi.assistant.meta' &&
-    previous.id === entry.parentId &&
-    m.role === 'assistant' &&
-    m.timestamp === previous.data?.timestamp
-      ? previous.data
-      : undefined;
-  const images = meta?.images?.length ? meta.images : nativePictures(parts, entry.id);
+  const meta = m.role === 'assistant' ? metadata?.get(entry.parentId) : undefined;
+  const images = meta?.images?.length ? meta.images : nativePictures(parts, entryID);
   const interrupted = m.role === 'assistant' && m.stopReason === 'aborted';
   if (!text && !images.length && !interrupted) return null;
   const kind = remote ? 'user' : m.role;
-  return {
+  const row = {
     id: index + 1,
-    message_id:
-      meta?.message_id ??
-      (kind === 'assistant' && !duplicates?.has(entry.id)
-        ? `pi:${session}:a:${m.timestamp}`
-        : `pi:${session}:${entry.id}`),
+    message_id: meta?.message_id ?? `pi:${session}:${entryID}`,
     kind,
     created_at: Number.isFinite(m.timestamp) ? new Date(m.timestamp).toISOString() : entry.timestamp,
     text: text || (interrupted ? 'Ответ прерван.' : 'Изображение'),
@@ -104,13 +159,23 @@ export function message(entry, index, session, previous, duplicates) {
     ...(remote && !m.details?.coordinator_receipt && {rid: m.details?.rid}),
     ...(m.model && {model: m.model, effort: meta?.effort ?? m.thinkingLevel}),
   };
+  if (remote && typeof entry.id === 'string' && entry.id && /^[a-f0-9]{64}$/.test(m.details?.coordinator_receipt)) {
+    const client = m.details.voice_client ?? m.details.rid;
+    if (uuid.test(client)) witnesses.set(row, {client, verifier: payloadDigest(m.details.coordinator_receipt)});
+  }
+  return row;
 }
 export function page(entries, before, limit, session) {
   const result = [],
-    duplicates = legacyCollisions(entries);
-  for (let i = Math.min(entries.length, (before || Infinity) - 1) - 1; i >= 0 && result.length < limit; i--) {
-    const row = message(entries[i], i, session, entries[i - 1], duplicates);
-    if (row) result.push(row);
+    metadata = assistantMetadata(entries);
+  // A long tool sequence folds into one disclosure, not a page of dialogue.
+  // Keep the steps and their native cursors alongside the requested messages.
+  let dialogue = 0;
+  for (let i = Math.min(entries.length, (before || Infinity) - 1) - 1; i >= 0 && dialogue < limit; i--) {
+    const row = message(entries[i], i, session, metadata);
+    if (!row) continue;
+    result.push(row);
+    if (row.kind === 'user' || row.kind === 'assistant') dialogue++;
   }
   return result.reverse();
 }

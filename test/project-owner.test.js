@@ -125,6 +125,29 @@ if (process.env.BAX_TEST_OWNER === '1' && process.send) {
     assert.equal(await owner.call('claim', 'win5', 'correction'), null);
     await owner.call('report', 'win5', {...trust, turn: 'new turn'});
     assert.equal(await owner.call('enqueue', 'A', 'correction', correction), 'rejected');
+    // A message after the last turn_end was never offered. Only a positive
+    // settlement from this exact lease can move it to the idle queue.
+    const late = {...payload, client:'late'}, issued = {...payload, client:'issued'};
+    await owner.call('enqueue', 'A', 'correction', issued);
+    const uncertain = await owner.call('claim', 'win5', 'correction');
+    await owner.call('enqueue', 'A', 'correction', late);
+    await owner.call('report', 'win5', {...trust, completedTurn:'new turn'});
+    assert.equal(await owner.call('enqueue', 'A', 'next', issued), 'uncertain');
+    const deferred = await owner.call('claim', 'win5', 'next');
+    assert.equal(deferred?.client, late.client);
+    for (const claim of [uncertain, deferred]) {
+      claim.proof = dispatchProof(claim);
+      assert.equal(await owner.call('settle', 'win5', claim, 'accepted'), true);
+    }
+    assert.equal(await owner.call('claim', 'win5', 'next'), null);
+    for (const [id, evidence] of [['aborted', {}], ['stale', {completedTurn:'other'}],
+      ['changed', {completedTurn:'active', executor:'other account'}]]) {
+      await owner.call('report', 'win5', {...trust, turn:'active'});
+      await owner.call('enqueue', 'A', 'correction', {...payload, client:id});
+      await owner.call('report', 'win5', {...trust, ...evidence});
+      assert.equal(await owner.call('claim', 'win5', 'next'), null);
+    }
+    await owner.call('report', 'win5', trust);
     const pending = {...payload, client: 'before-account-switch'};
     assert.equal(await owner.call('enqueue', 'A', 'next', pending), 'queued');
     await owner.kill();

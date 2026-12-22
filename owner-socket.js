@@ -8,7 +8,7 @@ import {endpoint, proof, jsonWire} from './owner-wire.js';
 export {endpoint, proof, jsonWire};
 import {ProjectOwner} from './project-owner.js';
 import {OwnerRelay} from './owner-relay.js';
-import {deliveredText, nextPrefix, taskContent} from './conversation.js';
+import {taskContent} from './conversation.js';
 import {uuid} from './registration.js';
 
 // Called by the dedicated local process; do not bind until this process has won the OS lock.
@@ -61,20 +61,13 @@ export async function listenOwner(directory, config, identity, onIdle = () => {}
           state: () => (identity.mode === 'history' ? readState : turn ? 'busy' : 'ready'),
           status: (s) => send({event: 'status', state: s}),
           prepare: (f) => {
-            if (
-              msg.native_turns &&
-              ['busy', 'waiting'].includes(readState) &&
-              !turn &&
-              !nextPrefix.test(f.text)
-            )
-              return null;
             try {
-              taskContent({...f, text: deliveredText(f.text)});
+              taskContent(f);
             } catch {
               return null;
             }
             return {
-              kind: turn && !nextPrefix.test(f.text) ? 'correction' : 'next',
+              kind: turn && f.intent !== 'next' ? 'correction' : 'next',
               payload: {
                 client: f.voice_job_id ? f.client_id : f.rid,
                 text: f.text,

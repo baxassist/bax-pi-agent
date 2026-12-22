@@ -187,13 +187,13 @@ test(
       await a.cmd('bind account-A', 'bound');
       await b.cmd('bind account-B', 'bound');
       await until(() => frames.some((f) => f.type === 'session.changed' && f.session === A), 'relay ready');
-      const invalid = await retry(A, randomUUID(), '/bax-next   ', 'validation_error');
+      const invalid = await retry(A, randomUUID(), '   ', 'validation_error');
       assert.equal(invalid.delivery, 'rejected');
       await enqueue(A, first, '/bax-next Original A');
       await a.cmd('pull', 'offered:true');
       await until(() => jobs.length === 1, 'first request');
-      assert.match(JSON.stringify(jobs[0].input.messages), /Original A/);
-      assert.doesNotMatch(JSON.stringify(jobs[0].input.messages), /coordinator_receipt|account-A|bax-next/);
+      assert.match(JSON.stringify(jobs[0].input.messages), /\/bax-next Original A/);
+      assert.doesNotMatch(JSON.stringify(jobs[0].input.messages), /coordinator_receipt|account-A/);
       await a.cmd('recover', 'recovered:0'); // in memory, no user/assistant entry to flush yet
       assert.equal((await retry(A, first, '/bax-next Original A', 'delivery_uncertain')).delivery, 'unknown');
       const finish = (job) => {
@@ -242,9 +242,9 @@ test(
       await again.cmd('auto', 'auto');
       const third = randomUUID(),
         fourth = randomUUID();
-      await enqueue(A, third, '/bax-next Automatic first');
+      await enqueue(A, third, 'Automatic first');
       await until(() => jobs.length === 3, 'automatic wake');
-      await enqueue(A, fourth, '/bax-next Automatic second');
+      await enqueue(A, fourth, 'Automatic second');
       assert.doesNotMatch(JSON.stringify(jobs[2].input.messages), /Automatic second/);
       finish(jobs[2]);
       await until(() => jobs.length === 4, 'pull on actual agent_settled');

@@ -3,7 +3,7 @@
 import {constants} from 'node:fs';
 import {open} from 'node:fs/promises';
 import {createInterface} from 'node:readline';
-import {task, taskContent, deliveredText, materialize} from './conversation.js';
+import {task, taskContent, materialize, message} from './conversation.js';
 import {uuid} from './registration.js';
 import {queuePayload, payloadDigest, dispatchProof} from './queue-payload.js';
 
@@ -49,11 +49,11 @@ export async function prepareNative(kind, worker, verifiedRoute, uploadDirectory
     !matches(await verifiedRoute())
   )
     return false;
-  if (payloadDigest(queuePayload(mail.text, mail.attachments, mail.voiceJob)) !== mail.digest) return false;
+  if (payloadDigest(queuePayload(mail.text, mail.attachments, mail.voiceJob, mail.afterTurn)) !== mail.digest) return false;
   const content = await materialize(
     taskContent({
       rid: mail.client,
-      text: deliveredText(mail.text),
+      text: mail.text,
       attachments: mail.attachments,
     }),
     uploadDirectory
@@ -74,7 +74,7 @@ export async function prepareNative(kind, worker, verifiedRoute, uploadDirectory
 }
 
 function nativeMatch(entry, expected) {
-  if (entry.type !== 'custom_message' || entry.customType !== task) return false;
+  if (entry.type !== 'custom_message' || entry.customType !== task || typeof entry.id !== 'string' || !entry.id) return false;
   const key = entry.details?.coordinator_receipt;
   if (typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key)) return false;
   const intent = expected.get(payloadDigest(key));
@@ -159,13 +159,18 @@ export async function reconcileNative(manager, worker, isCurrent) {
     const found = await persisted(manager, expected);
     for (const [key, id] of found) {
       if (!(await isCurrent())) return accepted;
-      if (
-        manager
-          .getBranch()
-          .some((e) => e.id === id && nativeMatch(e, expected) && e.details.coordinator_receipt === key) &&
-        (await settleNative(manager, worker, expected.get(payloadDigest(key)), key))
-      )
-        accepted++;
+      const locate = (entries) => entries.findIndex((e) => e.id === id && nativeMatch(e, expected) && e.details.coordinator_receipt === key);
+      if (locate(manager.getBranch()) < 0 || !(await settleNative(manager, worker, expected.get(payloadDigest(key)), key))) continue;
+      accepted++;
+      // The first live message may have preceded disk persistence. Republish only
+      // the same native entry, after the coordinator committed its acceptance.
+      // The execution turn may already have changed while settle() returned.
+      // A receipt belongs to the original session/entry and socket, not the next run.
+      if (!worker.live || !worker.isCurrent() || manager.getSessionId() !== expected.get(payloadDigest(key)).address.session) continue;
+      const entries = manager.getBranch(), index = locate(entries);
+      if (index < 0) continue;
+      const row = message(entries[index], index, manager.getSessionId());
+      if (row) worker.live('message', row);
     }
     const next = batch.at(-1).seq;
     if (!Number.isSafeInteger(next) || next <= after) throw Error('Invalid reconciliation cursor');

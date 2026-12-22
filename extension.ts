@@ -1,7 +1,7 @@
 import {createHash, randomUUID} from 'node:crypto';
-import {unlink} from 'node:fs/promises';
+import {readdir, stat, unlink, readFile, writeFile} from 'node:fs/promises';
 import {dirname, join} from 'node:path';
-import {projectLive} from './project-commands.js';
+import {projectLive, windowControls} from './project-commands.js';
 import {ProjectWindow} from './project-window.js';
 import {TerminalTasks} from './terminal-tasks.js';
 import {ManagedWindows} from './managed-windows.js';
@@ -11,6 +11,7 @@ import {OwnerReader} from './owner-reader.js';
 import {
   createLocalBashOperations,
   SettingsManager,
+  SessionManager,
   getAgentDir,
   type ExtensionAPI,
   type ExtensionContext,
@@ -21,6 +22,7 @@ import manifest from './package.json';
 import {Relay} from './relay.js';
 import {
   binding,
+  load,
   bindingFile,
   moveToProject,
   parseRegistration,
@@ -30,17 +32,7 @@ import {
   uuid,
 } from './registration.js';
 import {Voice} from './voice.js';
-import {
-  deliveredText,
-  legacyCollisions,
-  materialize,
-  message,
-  nextPrefix,
-  page,
-  supports,
-  task,
-  taskContent,
-} from './conversation.js';
+import {assistantMetadata, deliveredChoice, materialize, message, page, supports, task, taskContent, toolStep} from './conversation.js';
 import {files} from './project.js';
 import {PowerGuard} from './power.js';
 import {outputPictures} from './pictures.js';
@@ -89,12 +81,8 @@ export default function (pi: ExtensionAPI) {
     if (type === 'status' && fields.state) reportedState = fields.state;
     view.observe(type, fields);
     const window = reader ?? project;
-    if (
-      window &&
-      (['delta', 'message', 'done', 'status'].includes(type) || (project && projectLive.includes(type)))
-    )
-      return window.live(type, fields);
-    const sent = link?.send?.(type, {
+    const forwarded = window && (['delta', 'message', 'done', 'status'].includes(type) || (project && projectLive.includes(type)));
+    const sent = forwarded ? window.live(type, fields) : link?.send?.(type, {
       session,
       ...(runTrace && fields.turn_id && fields.turn_id === lastRun && {traceparent: runTrace}),
       ...fields,
@@ -117,6 +105,11 @@ export default function (pi: ExtensionAPI) {
   const voice = new Voice((type: string, data: unknown) => pi.appendEntry(type, data), send);
   let failed = false;
   let identity: {agent: string; install_id: string} | undefined;
+  type DirectConfig = ReturnType<typeof parseRegistration> & {install_id: string; mode?: string; title?: string; archived?: boolean};
+  let directConfig: DirectConfig | undefined;
+  let remoteSessionAction: {type: 'new' | 'select'; archived: boolean; rid: string; expected_session: string; target?: string; feed_prompt?: string} | undefined;
+  let selectionReceipt: {rid: string; session: string} | undefined;
+  let replacingSession = false;
   const updater = updates(pi, manifest.version, {
     busy: () =>
       changingModel ||
@@ -218,12 +211,20 @@ export default function (pi: ExtensionAPI) {
     }
   }
   function stats() {
-    const u = ctx.getContextUsage();
-    send('stats', {
-      model: modelID(ctx.model),
-      effort: pi.getThinkingLevel(),
-      context: u && {used: u.tokens, max: u.contextWindow},
-    });
+    if (!link?.send && !(project?.online && project.verified)) return;
+    // During replacement the old SDK context may already be disposed. Never
+    // block history delivery or send the previous conversation's counters.
+    let fields;
+    try {
+      if (ctx.sessionManager.getSessionId() !== session) return;
+      const usage = ctx.getContextUsage();
+      fields = {
+        model: ctx.model && modelID(ctx.model),
+        effort: pi.getThinkingLevel(),
+        context: usage && {used: usage.tokens, max: usage.contextWindow},
+      };
+    } catch { return; }
+    send('stats', fields);
   }
   const answerIntents = new Map<string, string>();
   function restore() {
@@ -231,7 +232,11 @@ export default function (pi: ExtensionAPI) {
     answerIntents.clear();
     gates = false;
     voice.restore(branch());
-    for (const e of branch())
+    for (const e of branch()) {
+      if (e.type === 'custom_message' && e.customType === task) {
+        const answer = (e.details as {answer?: string})?.answer;
+        if (answer) questions.delete(answer); // native admission may precede the resolved marker
+      }
       if (e.type === 'custom') {
         if (e.customType === 'bax.pi.approvals') gates = e.data === true;
         if (
@@ -251,6 +256,7 @@ export default function (pi: ExtensionAPI) {
           questions.delete((e.data as {id: string}).id);
         if (e.customType === 'bax.pi.resolved' && typeof e.data === 'string') questions.delete(e.data);
       }
+    }
   }
   const shown = new Set<string>();
   function card(replay = false) {
@@ -274,9 +280,9 @@ export default function (pi: ExtensionAPI) {
     if (!connected()) return;
     const entries = branch();
     if (cursor === entries.length) return;
-    const duplicates = legacyCollisions(entries);
+    const metadata = assistantMetadata(entries);
     for (let i = cursor; i < entries.length; i++) {
-      const row = message(entries[i], i, session, entries[i - 1], duplicates);
+      const row = message(entries[i], i, session, metadata);
       if (row) send('message', row);
     }
     cursor = entries.length;
@@ -284,6 +290,8 @@ export default function (pi: ExtensionAPI) {
   let power: PowerGuard | undefined;
   const capabilities = () => [
     ...supports,
+    'sessions.list',
+    'session.select', 'session.rename', 'session.close',
     'session.view',
     'power.get',
     ...(power?.supported ? ['power.set'] : []),
@@ -294,30 +302,156 @@ export default function (pi: ExtensionAPI) {
     if (q) {
       delete q.run;
       delete q.address;
+      if (answerIntents.has(q.question_id)) q.answer_queued = true;
     }
     return view.snapshot(
       {
         state: reportedState,
         question: q,
-        supports: capabilities(),
+        supports: project ? ['sessions.list','session.select','subscribe','history','run', ...windowControls] : capabilities(),
         run: runId,
         queued: [...pending],
-        canRun: !changingModel && !compacting && pending.size < 32,
+        canRun: pending.size < 32,
       },
       force
     );
   }
   function pushView() {
-    if (viewEnabled && link?.send) {
+    if (project?.verified) {
+      const s = snapshot();
+      if (s) project.live('session.view', {view: s});
+    } else if (viewEnabled && link?.send) {
       const s = snapshot();
       if (s) link.send('session.view', {session, view: s});
     }
   }
   function selection() {
-    send('caps', {mode: 'project', supports: capabilities(), remember: false, voice_jobs: true});
-    send('session.changed', {title: pi.getSessionName() || 'Разговор pi'});
+    send('caps', {mode: 'project', supports: capabilities(), readonly: false, window_archive: true, remember: false, voice_jobs: true});
+    const request = selectionReceipt?.session === session ? selectionReceipt : undefined;
+    const acknowledged = send('session.changed', {title: directConfig?.title || 'Разговор pi', ...(request && {rid: request.rid})});
+    if (acknowledged && request) {
+      selectionReceipt = undefined;
+      void unlink(file + '.selection').catch(() => undefined);
+    }
     send('status', {state: state()});
+    // session.changed clears client counters. Rebuild them even if the user
+    // only opens the conversation and never sends another prompt.
     stats();
+  }
+  function canArchiveWindow() {
+    return !terminals.running && ctx.isIdle() && !ctx.hasPendingMessages() && !runId && !settling &&
+      !approval && !questions.size && !pending.size && !publications.size && !changingModel && !compacting;
+  }
+  function replacementIsSafe(c: ExtensionContext) {
+    const unresolved = new Set<string>();
+    for (const entry of branch()) {
+      if (entry.type === 'custom') {
+        const data = entry.data as any;
+        if (entry.customType === 'bax.pi.intent' && uuid.test(data?.rid)) unresolved.add(data.rid);
+        if (entry.customType === 'bax.pi.rejected' && uuid.test(data?.rid)) unresolved.delete(data.rid);
+      }
+      if (entry.type === 'custom_message' && entry.customType === task && uuid.test(entry.details?.rid))
+        unresolved.delete(entry.details.rid);
+    }
+    return c.sessionManager.getSessionId() === session && c.isIdle() && !c.hasPendingMessages() &&
+      !runId && !pending.size && !later.size && !corrections.size && !questions.size && !approval &&
+      !compacting && !changingModel && !unresolved.size &&
+      ![...voice.jobs.values()].some((job: any) => ['queued', 'inProgress', 'unknown'].includes(job.status));
+  }
+  function sameBinding(b: any, config: DirectConfig, id: string) {
+    return b && !b.mode && b.session_id === id && b.agent === config.agent &&
+      b.install_id === config.install_id && b.key_id === config.key_id && b.url === config.url;
+  }
+  async function sessionItems(archived: boolean) {
+    const config = directConfig;
+    if (!config || !identity || config.mode) throw Error('Каталог доступен только для текущего прямого подключения pi.');
+    const listed = await SessionManager.list(ctx.cwd, ctx.sessionManager.getSessionDir());
+    const items = [] as Record<string, unknown>[];
+    for (const info of listed) {
+      const targetFile = await bindingFile(getAgentDir(), ctx.cwd, info.id);
+      const bound = await load(targetFile);
+      if (!sameBinding(bound, config, info.id) || (bound.archived === true) !== archived) continue;
+      items.push({
+        session: info.id,
+        title: (bound.title || info.name || (info.messageCount && info.firstMessage) || 'Новый разговор').slice(0, 120),
+        updated_at: Math.floor(info.modified.getTime() / 1000),
+        entries: info.messageCount,
+        current: info.id === session,
+        can_archive: !archived && info.id !== session,
+        state: info.id === session ? state() : 'ready',
+        pending_questions: info.id === session ? questions.size : 0,
+        unconfirmed: 0,
+        archived,
+      });
+    }
+    if (!archived && !items.some((item) => item.session === session)) items.push({
+      session, title: config.title || ctx.sessionManager.getSessionName() || 'Новый разговор', updated_at: Math.floor(Date.now() / 1000),
+      entries: branch().length, current: true, can_archive: false, state: state(), pending_questions: questions.size,
+      unconfirmed: 0, archived: false,
+    });
+    items.sort((a, b) => Number(b.updated_at) - Number(a.updated_at));
+    return items;
+  }
+  async function writeSelectionReceipt(targetFile: string, targetSession: string, rid: string) {
+    await writeFile(targetFile + '.selection', JSON.stringify({session: targetSession, rid}), {flag: 'wx', mode: 0o600});
+  }
+  async function readSelectionReceipt(targetFile: string, targetSession: string) {
+    const path = targetFile + '.selection';
+    let value: any;
+    try { value = JSON.parse(await readFile(path, 'utf8')); }
+    catch (e: any) { if (e.code === 'ENOENT') return undefined; throw Error('Квитанция выбора сессии повреждена.'); }
+    if (value?.session !== targetSession || !uuid.test(value?.rid)) throw Error('Квитанция выбора относится к другой сессии.');
+    return {rid: value.rid, session: targetSession};
+  }
+  async function replaceSession(action: NonNullable<typeof remoteSessionAction>, c: import('@earendil-works/pi-coding-agent').ExtensionCommandContext) {
+    const config = directConfig;
+    if (!config || config.mode || !identity || action.expected_session !== session || !replacementIsSafe(c))
+      throw Error('Разговор или доставка изменились. Новая сессия не создана.');
+    if (action.type === 'new') {
+      const feed = typeof action.feed_prompt === 'string' ? action.feed_prompt : '';
+      if (feed.length > 32000) throw Error('Начальная инструкция агента слишком длинная; новая сессия не создана.');
+      const result = await c.newSession({
+        async setup(manager) {
+          if (feed.trim()) manager.appendCustomEntry('bax.pi.feed-prompt', feed);
+          // pi defers persistence until a user/assistant turn. Reopen the native
+          // file so that the first turn appends rather than attempting wx again.
+          const path = manager.getSessionFile(), header = manager.getHeader();
+          if (!path || !header) throw Error('Для новой сессии нужно сохранение истории pi.');
+          const lines = [header, ...manager.getEntries()].map(entry => JSON.stringify(entry));
+          await writeFile(path, lines.join('\n') + '\n', {flag: 'wx', mode: 0o600});
+          manager.setSessionFile(path);
+        },
+        async withSession(next) {
+          const target = next.sessionManager.getSessionId();
+          const targetFile = await bindingFile(getAgentDir(), next.cwd, target);
+          if (await load(targetFile)) throw Error('Новая сессия уже имеет привязку; переключение остановлено.');
+          await save(getAgentDir(), targetFile, {...config, session_id: target, title: undefined, archived: false});
+          await writeSelectionReceipt(targetFile, target, action.rid);
+          await next.sendUserMessage('/bax-remote-bind', {expandPromptTemplates: true});
+        },
+      });
+      if (result.cancelled) throw Error('pi отменил создание сессии.');
+      return;
+    }
+    const target = action.target;
+    if (!target || target === session || !uuid.test(target)) throw Error('Нужен другой точный ID сессии.');
+    const targetFile = await bindingFile(getAgentDir(), c.cwd, target);
+    const bound = await load(targetFile);
+    if (!sameBinding(bound, config, target) || (bound.archived === true) !== action.archived)
+      throw Error('Эта сессия не подключена к тому же агенту pi.');
+    const path = await SessionManager.findById(c.cwd, target, c.sessionManager.getSessionDir());
+    if (!path) throw Error('Сохранённая сессия pi больше недоступна.');
+    if (!replacementIsSafe(c) || directConfig !== config) throw Error('Разговор занят или изменился.');
+    await writeSelectionReceipt(targetFile, target, action.rid);
+    const result = await c.switchSession(path, {
+      withSession: async (next) => {
+        await next.sendUserMessage('/bax-remote-bind', {expandPromptTemplates: true});
+      },
+    });
+    if (result.cancelled) {
+      await unlink(targetFile + '.selection').catch(() => undefined);
+      throw Error('pi отменил переключение сессии.');
+    }
   }
   function contextHistory(reply: Reply, rid?: string, error?: string) {
     const items = branch()
@@ -334,6 +468,7 @@ export default function (pi: ExtensionAPI) {
   let cancel: {rid: string; run: string} | undefined;
   let runId = '',
     branchEpoch = 0;
+  let settling = false;
   type Mail = {
     rid: string;
     content: any;
@@ -407,8 +542,8 @@ export default function (pi: ExtensionAPI) {
   let laterWake: ReturnType<typeof setTimeout> | undefined;
   function wakeLater() {
     if (laterWake || !later.size) return;
-    // Native startup may return to idle without agent_settled. Drain only tasks
-    // that have been admitted but have never been offered to pi.
+    // Only an already admitted, not-yet-handed-off item can be drained. This
+    // also wakes it if pi's startup failed before emitting agent_settled.
     laterWake = setTimeout(() => {
       laterWake = undefined;
       drainLater();
@@ -416,7 +551,7 @@ export default function (pi: ExtensionAPI) {
     }, 250).unref();
   }
   function drainLater() {
-    if (!ctx.isIdle() || runId || changingModel || compacting) return;
+    if (!ctx.isIdle() || runId || settling || changingModel || compacting || ctx.hasPendingMessages()) return;
     for (const next of later.values()) {
       later.delete(next.rid);
       if (next.model !== modelID(ctx.model)) {
@@ -434,9 +569,14 @@ export default function (pi: ExtensionAPI) {
       }
     }
   }
-  function closeRun() {
+  function closeRun(completed = false) {
     reconcile();
-    for (const m of corrections.values()) discard(m);
+    for (const m of corrections.values()) {
+      // A regular message may arrive after the final turn_end hook. Only move
+      // mail never handed to pi. Answers and aborted turns cannot be retargeted.
+      if (completed && !m.answer && !m.proposed) later.set(m.rid, m);
+      else discard(m);
+    }
     corrections.clear();
     runId = '';
   }
@@ -449,7 +589,7 @@ export default function (pi: ExtensionAPI) {
       {triggerTurn: true, deliverAs: 'followUp'}
     );
   }
-  async function frame(f: any, reply: any) {
+  async function frame(f: any, reply: any): Promise<any> {
     const respond = (type: string, fields: Record<string, any> = {}) => {
       const sent = reply(type, {session, ...fields});
       if (sent && ['run.received', 'voice.accepted', 'error'].includes(type)) {
@@ -472,12 +612,16 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     if (f.type === 'error') return;
+    const selectCurrent = ['session.select', 'session.rename', 'session.close'].includes(f.type);
+    if (selectCurrent && f.expected_session !== session) return reject('Разговор изменился. Обновите список.');
+    if (replacingSession && ['session.rename','session.close','run','model.set','session.compact'].includes(f.type))
+      return reject('Дождитесь завершения переключения.');
+    const listCurrent = f.type === 'sessions.list' && (!f.session || f.session === session);
     if (
-      (!['subscribe', 'files.list', 'files.read', 'skills.list', 'power.get', 'power.set'].includes(f.type) ||
-        f.session) &&
-      f.session !== session
-    )
-      return reject('Разговор изменился. Откройте его заново.');
+      !selectCurrent && !listCurrent &&
+      ((!['subscribe', 'files.list', 'files.read', 'skills.list', 'power.get', 'power.set'].includes(f.type) || f.session) &&
+        f.session !== session)
+    ) return reject('Разговор изменился. Откройте его заново.');
     if (f.type === 'subscribe' || f.type === 'history') {
       if (f.type === 'subscribe') {
         viewEnabled = true;
@@ -489,6 +633,9 @@ export default function (pi: ExtensionAPI) {
         respond('message', {...row, history_rid: f.rid});
       if (f.type === 'subscribe') {
         cursor = entries.length;
+        // Only this subscriber should receive the pending prefix, not every
+        // open client, an older page or an unaddressed legacy reader.
+        if (f.rid && streaming && prefix) respond('delta', {...streaming, history_rid: f.rid, chunk: prefix});
         card(true);
         for (const m of [...later.values(), ...corrections.values()]) queued(m);
       }
@@ -496,11 +643,68 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     switch (f.type) {
+      case 'sessions.list': {
+        if (!directConfig || (f.rid !== undefined && !uuid.test(f.rid))) return reject('Каталог сессий недоступен.');
+        try {
+          const archived = f.archived === true;
+          const rows = await sessionItems(archived);
+          if (f.cursor != null && (typeof f.cursor !== 'string' || !/^\d+$/.test(f.cursor))) return reject('Курсор списка сессий неверен.');
+          const offset = Number(f.cursor ?? 0);
+          if (!Number.isSafeInteger(offset) || offset < 0 || offset > rows.length) return reject('Курсор списка сессий неверен.');
+          const items = rows.slice(offset, offset + 50);
+          respond('sessions', {rid: f.rid, items, archived,
+            next_cursor: offset + items.length < rows.length ? String(offset + items.length) : null,
+            append: offset > 0, selected: session});
+        } catch (e) { reject(problem(e)); }
+        return;
+      }
+      case 'session.rename':
+      case 'session.close': {
+        const config = directConfig, closing = f.type === 'session.close';
+        if (!config || !uuid.test(f.rid) || !uuid.test(f.session)) return reject('Нужен точный ID сессии.');
+        if (closing && f.session === session) return reject('Сначала переключитесь на другую сессию, затем отправьте эту в архив.');
+        const title = typeof f.title === 'string' ? f.title.trim() : '';
+        if (!closing && (!title || Array.from(title).length > 100 || /[\u0000-\u001f\u007f]/.test(title))) return reject('Укажите название до 100 символов в одну строку.');
+        replacingSession = true;
+        try {
+          const path = await bindingFile(getAgentDir(), ctx.cwd, f.session);
+          const bound = await load(path);
+          if (!sameBinding(bound, config, f.session) || directConfig !== config ||
+              (bound.archived === true) !== (f.archived === true) || (closing && bound.archived))
+            return reject('Сессия недоступна. Обновите список.');
+          const updated = await save(getAgentDir(), path, closing ? {...bound, archived:true} : {...bound, title});
+          if (f.session === session) directConfig = updated;
+          if (!closing) respond('session.renamed', {session:f.session, rid:f.rid, title});
+          else respond('session.changed', {rid:f.rid, title:config.title || 'Разговор pi'});
+        } catch (e) { return reject(problem(e)); }
+        finally { replacingSession = false; }
+        return frame({type:'sessions.list', archived:f.archived === true}, reply);
+      }
+      case 'session.select': {
+        if (!directConfig || directConfig.mode || !identity || (f.session === 'new' && f.archived === true) || !uuid.test(f.rid))
+          return reject('Управление сессиями доступно только текущему прямому разговору pi.');
+        if (replacingSession) return remoteSessionAction?.rid === f.rid ? undefined : reject('Дождитесь подтверждения текущего переключения.');
+        if (f.session !== 'new' && (typeof f.session !== 'string' || !uuid.test(f.session)))
+          return reject('Нужен точный ID сессии pi.');
+        replacingSession = true;
+        remoteSessionAction = {type: f.session === 'new' ? 'new' : 'select', rid: f.rid,
+          expected_session: session, archived: f.archived === true, target: f.session === 'new' ? undefined : f.session,
+          feed_prompt: typeof f.feed_prompt === 'string' ? f.feed_prompt : undefined};
+        try { pi.sendUserMessage('/bax-remote-session', {expandPromptTemplates: true}); }
+        catch (e) {
+          remoteSessionAction = undefined; replacingSession = false;
+          return reject(problem(e));
+        }
+        return;
+      }
       case 'run': {
-        const next = typeof f.text === 'string' && nextPrefix.test(f.text);
+        const next = f.intent === 'next';
+        if (('intent' in f || 'expected_turn' in f) &&
+            (!next || typeof f.expected_turn !== 'string' || !f.expected_turn.trim()))
+          return reject('Нужны способ отправки и идентификатор хода.');
         let content;
         try {
-          content = taskContent({...f, text: deliveredText(f.text)});
+          content = taskContent(f);
         } catch (e) {
           return reject(problem(e));
         }
@@ -514,6 +718,7 @@ export default function (pi: ExtensionAPI) {
               f.rid,
               f.client_id ?? f.rid,
               f.voice_job_id ?? null,
+              ...(next ? [f.intent, f.expected_turn] : []),
               f.text,
               (f.attachments ?? []).map((a: {mime: string; data: string; name?: string}) => [
                 a.mime,
@@ -575,14 +780,13 @@ export default function (pi: ExtensionAPI) {
         }
         if (!ctx.model) return reject('Сначала выберите модель в pi.');
         if (pending.size >= 32) return reject('Очередь pi заполнена.');
+        if (next && f.expected_turn !== runId) return reject('Ход изменился. Проверьте разговор.');
         const target = runId,
-          model = modelID(ctx.model),
+          model = (changingModel || next || !target ? pendingChoice()?.model : undefined) ?? modelID(ctx.model),
           epoch = branchEpoch;
         const size =
           Buffer.byteLength(f.text) +
           (f.attachments ?? []).reduce((sum: number, a: {data: string}) => sum + a.data.length, 0);
-        if (changingModel || compacting || (f.voice_job_id && !target && !ctx.isIdle()))
-          return reject('pi заканчивает операцию. Сообщение не отправлено.', 'turn_transition');
         if (f.voice_job_id) {
           try {
             if (!voice.admit(f)) return;
@@ -617,17 +821,17 @@ export default function (pi: ExtensionAPI) {
             size,
           };
           if (
-            (target && target !== runId) ||
             epoch !== branchEpoch ||
-            model !== modelID(ctx.model) ||
-            changingModel || compacting ||
-            (mail.client && !target && !ctx.isIdle())
+            (target && target !== runId && !next && (cancel || failed || ctx.signal?.aborted)) ||
+            (model !== modelID(ctx.model) && model !== pendingChoice()?.model)
           )
             return discard(mail);
-          if (target || !ctx.isIdle() || runId || later.size) {
+          const transition = changingModel || compacting || settling || target !== runId;
+          if (transition || target || !ctx.isIdle() || runId || later.size || ctx.hasPendingMessages()) {
             if (!canHold(size)) return discard(mail, 'Очередь вложений заполнена. Сообщение не отправлено.');
             // No active target at admission: this is a new task, not a late correction.
-            const separate = next || !target;
+            // pi starts it on the first safe boundary of the same session and model.
+            const separate = next || !target || transition;
             (separate ? later : corrections).set(mail.rid, mail);
             queued(mail);
             pushView();
@@ -680,8 +884,10 @@ export default function (pi: ExtensionAPI) {
         });
         return;
       case 'cancel': {
-        const rid = f.rid ?? randomUUID(); // Older mobile clients omit the optional request ID.
-        if (f.scope !== 'turn' || !uuid.test(rid)) return reject('Нужны текущий ход и ID запроса отмены.');
+        const rid = f.rid;
+        if (f.scope !== 'turn' || typeof rid !== 'string' || !uuid.test(rid) ||
+            typeof f.expected_turn !== 'string' || !f.expected_turn)
+          return reject('Нужны текущий ход и ID запроса отмены.');
         const last = ctx.sessionManager
           .getEntries()
           .reverse()
@@ -695,22 +901,22 @@ export default function (pi: ExtensionAPI) {
           const prior = last.data as {run: string; phase: string};
           // A repeat may refer to another run or a prior process. Never emit a
           // terminal frame for the *current* run and never issue a second abort.
-          return respond('status', {
-            state: state(),
-            rid: f.rid,
-            cancel_turn: prior.run,
-            cancel_result: prior.phase === 'requested' ? 'unknown' : prior.phase,
-          });
+          if (prior.run !== f.expected_turn) return reject('ID запроса относится к другому ходу.');
+          if (!['interrupted', 'failed', 'completed'].includes(prior.phase))
+            return respond('error', {rid, operation:'cancel', delivery:'unknown', code:'external_outcome_unknown',
+              message:'Исход прежнего запроса остановки не подтверждён.'});
+          return respond('cancel.result', {rid, turn_id: prior.run, outcome: 'requested'});
         }
-        if (!runId || ctx.isIdle() || cancel || (f.expected_turn && f.expected_turn !== runId))
+        if (!runId || ctx.isIdle() || cancel || f.expected_turn !== runId)
           return reject('Нет такого активного хода или остановка уже запрошена.');
         cancel = {rid, run: runId};
         pi.appendEntry('bax.pi.cancel', {...cancel, phase: 'requested'});
         live();
         ctx.abort();
-        return;
+        return respond('cancel.result', {rid, turn_id: f.expected_turn, outcome: 'requested'});
       }
       case 'context.get':
+        stats();
         contextHistory(reply, f.rid);
         return;
       case 'session.compact':
@@ -775,15 +981,23 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       case 'answer': {
+        if (f.remember !== false || !uuid.test(f.question_id)) return reject('Нужен однократный ответ с ID вопроса.');
         if (approval?.card.question_id === f.question_id && approval) {
-          if (f.remember || !['allow', 'deny'].includes(f.verdict)) return reject('Нужен однократный ответ.');
+          if (!['allow', 'deny'].includes(f.verdict) || (f.option !== undefined && f.option !== ''))
+            return reject('Нужен однократный ответ.');
           approval.finish(f.verdict === 'allow');
           return;
         }
         const q = questions.get(f.question_id);
         // Legacy iOS identifies a choice by its card only. Use that card's own
         // UUID as the stable delivery id; never infer a question from selection.
-        if (q && f.rid === undefined) f = {...f, rid: q.question_id};
+        if (f.rid === undefined) f = {...f, rid: f.question_id};
+        if (!q && uuid.test(f.question_id) && uuid.test(f.rid) && f.verdict === 'choice' &&
+            typeof f.option === 'string' && f.option.trim() && f.option.length <= 8000 &&
+            deliveredChoice(branch(), f.question_id, f.option)) {
+          send('question.resolved', {question_id: f.question_id, delivery: 'accepted'});
+          return;
+        }
         if (
           !q ||
           f.verdict !== 'choice' ||
@@ -814,11 +1028,14 @@ export default function (pi: ExtensionAPI) {
             coordinator_executor: route.executor,
           };
         }
-        if (pending.has(f.rid)) return;
+        if (answerIntents.has(q.question_id)) {
+          if (viewEnabled || project?.verified) respond('session.view', {view: snapshot(true)});
+          return;
+        }
+        if (pending.has(f.rid)) return reject('Этот ID уже занят другой отправкой.');
         if (pending.size >= 32) return reject('Очередь pi заполнена.');
         if (runId && q.run !== runId)
           return reject('Вопрос относится к другому ходу. Дождитесь окончания текущей задачи.');
-        if (answerIntents.has(q.question_id)) return reject('Ответ уже ожидает доставки.');
         if (!runId && !ctx.isIdle()) return reject('Ход меняется. Ответ не отправлен.');
         let content = `${q.text}\nОтвет: ${f.option}`;
         if (q.group_id) {
@@ -856,8 +1073,12 @@ export default function (pi: ExtensionAPI) {
             model: modelID(ctx.model),
             size: Buffer.byteLength(content),
           });
+          pushView(); // queued until pi actually admits the correction at the turn boundary
         } else if (ctx.isIdle()) queue(f.rid, content, {answer: q.question_id, ...choiceGuard});
-        else return reject('Ход меняется. Ответ не отправлен.');
+        else {
+          answerIntents.delete(q.question_id);
+          return reject('Ход меняется. Ответ не отправлен.');
+        }
         return;
       }
       default:
@@ -865,11 +1086,14 @@ export default function (pi: ExtensionAPI) {
     }
   }
   function invalidateBranch() {
+    streaming = undefined;
+    prefix = '';
     branchEpoch++;
     lastRun = '';
     viewEnabled = false;
     view = new SessionView();
     cancel = undefined;
+    settling = false;
     closeRun();
     for (const m of later.values()) discard(m);
     later.clear();
@@ -877,6 +1101,7 @@ export default function (pi: ExtensionAPI) {
     laterWake = undefined;
   }
   function stop() {
+    directConfig = undefined;
     invalidateBranch();
     void power?.close();
     power = undefined;
@@ -896,6 +1121,7 @@ export default function (pi: ExtensionAPI) {
   }
   function connect(config: ReturnType<typeof parseRegistration> & {install_id: string; mode?: string}) {
     stop();
+    directConfig = config.mode ? undefined : config;
     identity = {agent: config.agent, install_id: config.install_id};
     relayState = 'connecting';
     cursor = branch().length;
@@ -920,10 +1146,13 @@ export default function (pi: ExtensionAPI) {
         project = new ProjectWindow(pi, ctx, dirname(file), file, config, entry ?? '', manifest.version, {
           creationEnabled: async () => {
             const a = await factory?.abilities();
-            return {...a, background: a?.background === true && nativeShell};
+            return {...a, background: a?.background === true && nativeShell,
+              archiveReady: canArchiveWindow(), questions: questions.size + (approval ? 1 : 0)};
           },
           expectedExecutor: managed?.executor,
           launchProof: managedProof,
+          currentView: () => snapshot(true),
+          historyState: () => ({view: snapshot(true), prefix: streaming && prefix ? {...streaming, chunk: prefix} : undefined}),
           afterHistory: () => {
             card(true);
             if (project?.verified) {
@@ -1001,20 +1230,8 @@ export default function (pi: ExtensionAPI) {
               return reply('managed.result', {rid: f.rid, child: f.child});
             }
             if (f.type === 'session.close') {
-              if (
-                !project?.online ||
-                terminals.running ||
-                f.session !== session ||
-                !ctx.isIdle() ||
-                ctx.hasPendingMessages() ||
-                runId ||
-                approval ||
-                questions.size ||
-                pending.size ||
-                publications.size ||
-                changingModel ||
-                compacting
-              )
+              const source = project;
+              if (!source?.online || f.session !== session || !canArchiveWindow())
                 return reply('error', {
                   session: f.session,
                   rid: f.rid,
@@ -1024,19 +1241,7 @@ export default function (pi: ExtensionAPI) {
                   message: 'Разговор работает или ждёт подтверждения.',
                 });
               const resumeProfile = await factory?.resumeProfile(managed?.feed ?? '');
-              if (
-                terminals.running ||
-                f.session !== session ||
-                !ctx.isIdle() ||
-                ctx.hasPendingMessages() ||
-                runId ||
-                approval ||
-                questions.size ||
-                pending.size ||
-                publications.size ||
-                changingModel ||
-                compacting
-              )
+              if (source !== project || !source.online || f.session !== session || !canArchiveWindow())
                 throw Error('Разговор изменился.');
               return reply('archive.ready', {rid: f.rid, resumeProfile});
             }
@@ -1075,8 +1280,10 @@ export default function (pi: ExtensionAPI) {
             await frame(f, reply);
           },
           modelsFile: join(getAgentDir(), 'models.json'),
-          turn: () => runId || null,
-          blocked: () => changingModel || compacting || !!approval || !!questions.size,
+          // Keep the address until agent_settled supplies a final outcome. An
+          // agent_end callback alone does not prove a successful completion.
+          turn: () => runId || (settling ? lastRun : null),
+          blocked: () => settling || changingModel || compacting || !!approval || !!questions.size || ctx.hasPendingMessages(),
           status: (s: string) => {
             relayState = s;
             if (s === 'ready') {
@@ -1140,6 +1347,7 @@ export default function (pi: ExtensionAPI) {
         },
         async ready() {
           selection();
+          for (const m of [...later.values(), ...corrections.values()]) queued(m);
           if (ctx.isIdle() && pendingChoice())
             send('model.settings', modelSettings(undefined, await applyChoice()));
           updater.ready(ctx);
@@ -1187,7 +1395,14 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     const v = await binding(file);
-    if (v) connect(v);
+    if (v) {
+      selectionReceipt = v.mode ? undefined : await readSelectionReceipt(file, session);
+      if (v.archived === true && !v.mode) {
+        v.archived = false;
+        await save(getAgentDir(), file, v);
+      }
+      connect(v);
+    }
   });
   pi.on('session_shutdown', stop);
   pi.on('user_bash', async (e, c) => {
@@ -1219,6 +1434,9 @@ export default function (pi: ExtensionAPI) {
   pi.on('before_agent_start', (e) => {
     instructionSources(e.systemPromptOptions);
     if (managed?.feed) return {systemPrompt: e.systemPrompt + '\n\n' + managed.feed};
+    const feed = branch().reverse().find((entry) => entry.type === 'custom' && entry.customType === 'bax.pi.feed-prompt');
+    if (feed?.type === 'custom' && typeof feed.data === 'string' && feed.data.trim())
+      return {systemPrompt: e.systemPrompt + '\n\n' + feed.data};
   });
   pi.registerCommand('bax-window-launch', {
     description: 'Разрешить (on) или запретить (off) новые независимые окна этого проекта с телефона',
@@ -1297,7 +1515,7 @@ export default function (pi: ExtensionAPI) {
         ))
       ) {
         if (idle() && !identity && !(await binding(target)) && idle()) {
-          const installed = await save(getAgentDir(), target, cfg, () => idle() && !identity);
+          const installed = await save(getAgentDir(), target, {...cfg, session_id: thread}, () => idle() && !identity);
           if (idle() && !identity) connect(installed);
         }
       }
@@ -1307,6 +1525,46 @@ export default function (pi: ExtensionAPI) {
       pairingInput = false;
     }
     return handled;
+  });
+  pi.registerCommand('bax-remote-bind', {
+    description: 'Восстановить связь pi после создания или выбора сессии',
+    async handler(_, c) {
+      if (!c.hasUI) return c.ui.notify('Новую связь pi не удалось подтвердить.', 'error');
+      try {
+        const current = c.sessionManager.getSessionId();
+        const targetFile = await bindingFile(getAgentDir(), c.cwd, current);
+        const config = await load(targetFile);
+        if (!config || config.mode || config.session_id !== current)
+          throw Error('Нет привязки для этого разговора.');
+        ctx = c; session = current; file = targetFile;
+        selectionReceipt = await readSelectionReceipt(targetFile, current);
+        if (link && identity?.agent === config.agent && identity?.install_id === config.install_id) {
+          if (link.send && selectionReceipt) selection();
+          return;
+        }
+        connect(config);
+      } catch (e) { c.ui.notify(`Новая связь pi не подтверждена: ${problem(e)}`, 'error'); }
+    },
+  });
+  pi.registerCommand('bax-remote-session', {
+    description: 'Создать или открыть сессию pi из Бакса',
+    async handler(_, c) {
+      const action = remoteSessionAction;
+      remoteSessionAction = undefined;
+      if (!action || !replacingSession) return c.ui.notify('Команда доступна только по запросу Бакса.', 'warning');
+      ctx = c;
+      try {
+        await replaceSession(action, c);
+      } catch (e) {
+        selectionReceipt = undefined;
+        if (link?.send && session === action.expected_session)
+          send('error', {session: action.expected_session, rid: action.rid, operation: 'session.select',
+            delivery: 'rejected', code: 'session_command_failed', message: problem(e)});
+        else c.ui.notify(`Переключение сессии не подтверждено: ${problem(e)}`, 'error');
+      } finally {
+        replacingSession = false;
+      }
+    },
   });
   pi.registerCommand('bax-connect', {
     description: 'Подключить разговор к Баксу (history — просмотр, project — адресная очередь)',
@@ -1381,7 +1639,7 @@ export default function (pi: ExtensionAPI) {
         ))
       )
         return;
-      connect(await save(getAgentDir(), file, mode ? {...config, mode} : config));
+      connect(await save(getAgentDir(), file, {...config, mode: mode || undefined, session_id: session}));
     },
   });
   pi.registerCommand('bax-attach', {
@@ -1401,7 +1659,7 @@ export default function (pi: ExtensionAPI) {
       );
       const agent = await c.ui.select('Какому агенту открыть этот разговор?', labels);
       const config = agent && bindings[labels.indexOf(agent)];
-      if (config) connect(await save(getAgentDir(), file, config));
+      if (config) connect(await save(getAgentDir(), file, {...config, session_id: session, title: undefined, archived: false}));
     },
   });
   pi.registerCommand('bax-status', {
@@ -1454,7 +1712,7 @@ export default function (pi: ExtensionAPI) {
       if (!option?.trim() || owner !== identity || thread !== session || !questions.has(q.question_id))
         return;
       await frame(
-        {type: 'answer', session, rid: randomUUID(), question_id: q.question_id, verdict: 'choice', option},
+        {type: 'answer', session, rid: randomUUID(), question_id: q.question_id, remember:false, verdict: 'choice', option},
         (type: string, fields: any) => {
           if (type === 'error') c.ui.notify(fields.message, 'error');
         }
@@ -1559,15 +1817,22 @@ export default function (pi: ExtensionAPI) {
     failed = false;
     send('status', {state: 'busy'});
   });
-  let streaming: {message_id: string; turn_id: string; effort: string} | undefined;
+  let streaming: {id: number; message_id: string; turn_id: string; effort: string} | undefined;
+  let prefix = ''; // Only the visible text of this unfinished message, in memory.
   pi.on('message_start', (e) => {
     const m = e.message;
-    if (m.role === 'assistant' && identity)
+    if (m.role === 'assistant' && identity) {
+      // Publish the committed prompt before the first chunk. This is a provisional
+      // sort cursor only: the final row takes its real cursor from the journal.
+      live();
+      prefix = '';
       streaming = {
+        id: (link?.send ? cursor : branch().length) + 1,
         message_id: `pi:${session}:a:${randomUUID()}`,
         turn_id: runId,
         effort: pi.getThinkingLevel(),
       };
+    }
     if (m.role !== 'custom' || m.customType !== task) return;
     const details = m.details as {rid?: string; answer?: string; voice_client?: string; traceparent?: string};
     if (project && ((m.details as any)?.coordinator_receipt || (m.details as any)?.choice_receipt)) {
@@ -1589,37 +1854,43 @@ export default function (pi: ExtensionAPI) {
     failed = e.message.stopReason === 'error';
     const meta = streaming,
       owner = identity;
-    streaming = undefined;
     if (!meta || !owner) return;
     const images = await outputPictures(ctx.cwd, e.message.content);
+    if (streaming !== meta) return;
+    streaming = undefined;
+    prefix = '';
     if (identity === owner)
       pi.appendEntry('bax.pi.assistant.meta', {
-        ...meta,
-        timestamp: e.message.timestamp,
+        message_id: meta.message_id,
+        turn_id: meta.turn_id,
+        effort: meta.effort,
         ...(images.length && {images}),
       });
   });
   pi.on('tool_execution_start', (e) => {
     if (runId) {
-      view.steps.push({tool: e.toolName, state: 'running', id: e.toolCallId});
+      live(); // A visible intermediate answer must not wait for a long tool to finish.
+      const step = toolStep(e.toolCallId, e.toolName, e.args);
+      if (!step || view.steps.some((s) => s.id === step.id)) return;
+      view.steps.push({...step, state: 'running'});
       if (view.steps.length > 12) view.steps.shift();
       pushView();
     }
   });
   pi.on('tool_execution_end', (e) => {
     const step = view.steps.find((s) => s.id === e.toolCallId);
-    if (step) {
+    if (step && step.state === 'running' && typeof e.isError === 'boolean') {
       step.state = e.isError ? 'failed' : 'done';
       pushView();
     }
   });
   pi.on('message_update', (e) => {
     const d = e.assistantMessageEvent;
-    if (d.type === 'text_delta')
-      send('delta', {
-        ...(streaming ?? {message_id: `pi:${session}:a:${e.message.timestamp}`}),
-        chunk: d.delta,
-      });
+    // A delta without its start has no safe target. The final row still arrives via live().
+    if (d.type === 'text_delta' && streaming) {
+      prefix += d.delta;
+      send('delta', {...streaming, chunk: d.delta});
+    }
   });
   pi.on('turn_start', () => {
     if (proposedVoice) {
@@ -1692,7 +1963,10 @@ export default function (pi: ExtensionAPI) {
     }
     if (drafts.length) return {entries: [...e.entries, ...drafts], continue: true};
   });
-  pi.on('agent_end', closeRun);
+  pi.on('agent_end', () => {
+    settling = true;
+    closeRun(!failed && !cancel && !ctx.signal?.aborted);
+  });
   pi.on('agent_settled', async (e) => {
     live();
     const status = e.aborted ? 'interrupted' : failed ? 'failed' : 'completed';
@@ -1707,6 +1981,7 @@ export default function (pi: ExtensionAPI) {
         turn_id: lastRun,
         message: 'pi не получил ответ модели. Проверьте сессию на компьютере.',
       });
+    const completedTurn = status === 'completed' && !cancel && !ctx.signal?.aborted ? lastRun : undefined;
     if (project) await project.recover().catch(() => 0);
     proposedVoice = undefined;
     if (!voice.finish(status))
@@ -1715,15 +1990,18 @@ export default function (pi: ExtensionAPI) {
     send('status', {state: 'ready'});
     stats();
     if (pendingChoice()) send('model.settings', modelSettings(undefined, await applyChoice()));
+    settling = false;
     drainLater();
+    wakeLater();
     guardedWindow = undefined;
-    project?.settled();
+    project?.settled(completedTurn);
     updater.schedule(ctx);
   });
   pi.on('model_select', () => {
     project?.changed();
     stats();
   });
+  pi.on('session_compact', stats);
   pi.on('thinking_level_select', stats);
   pi.registerTool({
     name: 'bax_status',

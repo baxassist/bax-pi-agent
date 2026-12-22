@@ -70,9 +70,10 @@ export class CoordinatorQueue {
     }
   }
   // fingerprint only immutable task fields, not reconnection trace IDs or JSON object key order
-  enqueue(address, {client, text, attachments = [], voiceJob = null}) {
+  enqueue(address, {client, text, attachments = [], voiceJob = null, afterTurn}, activeTurn) {
     if (
       !token(client) ||
+      (afterTurn !== undefined && (address.kind !== 'next' || !token(afterTurn) || !afterTurn.trim())) ||
       typeof text !== 'string' ||
       !Array.isArray(attachments) ||
       (voiceJob !== null && !token(voiceJob))
@@ -83,7 +84,7 @@ export class CoordinatorQueue {
       if ((name !== null && !token(name)) || !token(mime) || typeof data !== 'string')
         throw Error('Invalid queued attachment');
     }
-    const payload = queuePayload(text, attachments, voiceJob);
+    const payload = queuePayload(text, attachments, voiceJob, afterTurn);
     if (payload.length > maxBytes) throw Error('Queue payload too large');
     const digest = payloadDigest(payload);
     return this.#transaction((db) => {
@@ -98,6 +99,9 @@ export class CoordinatorQueue {
         // replace its route or grant another claim. The first dispatch decision is final.
         return old.state === 'queued' ? 'bound_elsewhere' : old.state;
       }
+      // Only a new intent requires a live predecessor. A replay after settlement
+      // must recover the existing disposition without assigning another turn.
+      if (afterTurn !== undefined && activeTurn !== afterTurn) return 'stale_turn';
       if (voiceJob && db.prepare('SELECT 1 FROM voice_binding WHERE job=?').get(voiceJob)) return 'conflict';
       const {n, bytes} = db
         .prepare(
@@ -168,6 +172,11 @@ export class CoordinatorQueue {
         };
       });
   }
+  echoState(session, client, verifier) {
+    if (!token(client) || typeof verifier !== 'string' || !/^[a-f0-9]{64}$/.test(verifier)) return;
+    return this.#db.prepare(`SELECT state FROM delivery JOIN dispatch USING(seq)
+      WHERE client=? AND verifier=? AND json_extract(route,'$[0]')=?`).get(client, verifier, session)?.state;
+  }
   voiceBinding(session, client) {
     return this.#db
       .prepare(
@@ -191,18 +200,21 @@ export class CoordinatorQueue {
       .prepare("UPDATE delivery SET state='rejected',payload=NULL WHERE route=? AND state='queued'")
       .run(routeKey(address)).changes;
   }
-  retainVerified(session, branch, executor, turn) {
+  retainVerified(session, branch, executor, turn, completedTurn) {
     // The failed owner may never have seen the switch. Examine persisted addresses,
     // not just the previous in-memory report. No payload reads and no uncertain → rejected.
     const base = {session, branch, executor};
     const next = routeKey({...base, kind: 'next', turn: null});
     const correction = turn ? routeKey({...base, kind: 'correction', turn}) : next;
-    return this.#db
-      .prepare(
-        `UPDATE delivery SET state='rejected',payload=NULL WHERE state='queued'
-      AND json_extract(route,'$[0]')=? AND route NOT IN (?,?) RETURNING client`
-      )
-      .all(session, next, correction);
+    return this.#transaction(db => {
+      if (turn === null && completedTurn) {
+        const previous = routeKey({...base, kind: 'correction', turn: completedTurn});
+        // Never move an issued intent, even if its native receipt has not arrived.
+        db.prepare("UPDATE delivery SET route=? WHERE route=? AND state='queued'").run(next, previous);
+      }
+      return db.prepare(`UPDATE delivery SET state='rejected',payload=NULL WHERE state='queued'
+        AND json_extract(route,'$[0]')=? AND route NOT IN (?,?) RETURNING client`).all(session, next, correction);
+    });
   }
   rememberCommand(rid, fields) {
     const fingerprint = hash(JSON.stringify(fields));
@@ -231,6 +243,9 @@ export class CoordinatorQueue {
       if(!db.prepare('DELETE FROM archived_window WHERE session=? AND branch=? AND executor=?').run(session,branch,executor).changes)return false;
       db.prepare('DELETE FROM archived_launch WHERE session=?').run(session);this.select(session);return true;
     });
+  }
+  outstanding(session) {
+    return this.#db.prepare("SELECT count(*) n FROM delivery WHERE state IN ('queued','uncertain') AND json_extract(route,'$[0]')=?").get(session).n;
   }
   hasOutstanding() {
     return !!this.#db.prepare("SELECT 1 FROM delivery WHERE state IN ('queued','uncertain') LIMIT 1").get();

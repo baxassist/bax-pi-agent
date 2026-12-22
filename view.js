@@ -14,7 +14,8 @@ export class SessionView {
   observe(type, fields) {
     if (fields.history_rid) return;
     if (type === 'error' && !['subscribe', 'history'].includes(fields.operation)) {
-      const id = fields.rid || `${fields.operation ?? 'turn'}:${fields.turn_id ?? ''}:${fields.code}`;
+      const id = fields.rid || fields.error_id || (fields.turn_id
+        ? `${fields.operation ?? 'turn'}:${fields.turn_id}:${fields.code}` : randomUUID());
       if (!this.failures.has(id) && this.failures.size >= 32)
         this.failures.delete(this.failures.keys().next().value);
       this.failures.set(id, {
@@ -39,7 +40,7 @@ export class SessionView {
   snapshot({state, question, supports, run, queued, canRun}, force = false) {
     const actions = supports.filter(
       (a) =>
-        !['files.read.index', 'history.done', 'attachments', 'session.view'].includes(a) &&
+        !['files.read.index', 'history.done', 'attachments', 'session.view', 'run.next'].includes(a) &&
         (a !== 'cancel' || (run && state !== 'ready')) &&
         (a !== 'answer' || question) &&
         (a !== 'session.compact' || state === 'ready') &&

@@ -50,6 +50,7 @@ export class ProjectWindow {
               },
               title: () => this.pi.getSessionName(),
               control: this.handlers.control,
+              historyState: this.handlers.historyState,
               afterHistory: this.handlers.afterHistory,
               fullWindow: true,
             }
@@ -97,7 +98,8 @@ export class ProjectWindow {
           () => this.ctx.isIdle() && !this.handlers.blocked(),
           this.file + '.uploads',
           (code) => this.#status(code),
-          this.handlers.creationEnabled
+          this.handlers.creationEnabled,
+          this.handlers.currentView
         );
         void this.#pump.wake();
         await worker.closed;
@@ -161,10 +163,10 @@ export class ProjectWindow {
   changed() {
     void this.#pump?.wake();
   }
-  settled() {
+  settled(completedTurn) {
     this.#guard = this.#requestHeaders = undefined;
     this.#proofs.clear();
-    void this.#pump?.settled();
+    void this.#pump?.settled(completedTurn);
   }
   offered(details) {
     if (details?.coordinator_receipt || details?.choice_receipt) {

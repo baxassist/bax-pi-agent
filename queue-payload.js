@@ -1,11 +1,12 @@
 // Stable across owner/worker and SQLite upgrades. Never include retry/trace fields.
 import {createHash} from 'node:crypto';
-export function queuePayload(text, files, voiceJob) {
+export function queuePayload(text, files, voiceJob, afterTurn) {
   return Buffer.from(
     JSON.stringify({
       text,
       attachments: files.map(({name = null, mime, data}) => ({name, mime, data})),
       voiceJob,
+      ...(afterTurn !== undefined && {afterTurn}),
     })
   );
 }

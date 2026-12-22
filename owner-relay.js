@@ -12,6 +12,20 @@ export class OwnerRelay {
   #online = false;
   #creating;
   #selectionEpoch = 0;
+  #epoch = randomUUID();
+  #revision = 0;
+  // One owner survives worker replacement. Its revisions order only snapshots
+  // already scoped to a live lease; only the owner can attest the durable queue.
+  #projection(lease, view) {
+    if (!view || !lease.route || this.#owner.list().selected !== lease.session ||
+        !uuid.test(view.epoch) || !Number.isSafeInteger(view.revision) || view.revision < 0 || !Array.isArray(view.actions)) return;
+    // Route checks can finish after a live event from the same worker. Never
+    // stamp an older question with a newer revision in the public epoch.
+    if (lease.sourceView && (lease.sourceView.epoch !== view.epoch || lease.sourceView.revision >= view.revision)) return;
+    lease.sourceView = {epoch: view.epoch, revision: view.revision};
+    const actions = view.actions.filter(op => op !== 'background.stop' || lease.monitor);
+    return {...view, epoch: this.#epoch, revision: ++this.#revision, actions, queue: this.#owner.queuedText(lease)};
+  }
   #historyOnly;
   #nativeProject = false;
   constructor(owner, config, {mode, ...identity}) {
@@ -43,7 +57,8 @@ export class OwnerRelay {
     return {
       update: (begin) => this.#owner.update(lease, begin),
       report: (state) => {
-        const wasVerified = !!lease.route,
+        const previousTurn = lease.turn,
+          wasVerified = !!lease.route,
           previousCreate = lease.create,
           previousMonitor = lease.monitor;
         lease.create =
@@ -52,6 +67,8 @@ export class OwnerRelay {
             : null;
         lease.launchProof = state.launchProof;
         lease.monitor = state.background === true;
+        lease.archiveReady = state.archiveReady === true;
+        lease.questions = Number.isSafeInteger(state.questions) && state.questions >= 0 ? state.questions : undefined;
         for (const {client} of this.#owner.report(lease, state))
           this.#relay.send?.('error', {
             session,
@@ -70,6 +87,10 @@ export class OwnerRelay {
           (!this.#owner.list().selected || this.#owner.list().selected === session)
         )
           this.#announce();
+        if (worker.nativeTurns && lease.route && previousTurn !== lease.turn && this.#owner.list().selected === session)
+          this.#relay.send?.('status', {session, state: lease.turn ? 'busy' : 'ready', ...(lease.turn && {turn_id: lease.turn})});
+        const view = worker.nativeTurns && this.#projection(lease, state.view);
+        if (view) this.#relay.send?.('session.view', {session, view});
         if (this.#creating?.child === session && lease.route) this.#creating.arrived();
       },
       live: (type, fields) => {
@@ -83,6 +104,14 @@ export class OwnerRelay {
           )
         )
           return false;
+        if (type === 'message' && !(fields = this.#owner.echo(lease, fields))) return false;
+        if (type === 'session.view') {
+          const view = this.#projection(lease, fields.view);
+          if (!view) return false;
+          fields = {view};
+        }
+        if (type === 'status' && worker.nativeTurns && ['busy', 'waiting'].includes(fields.state) && lease.turn)
+          fields = {...fields, turn_id: lease.turn};
         if (type === 'question' && fields.kind === 'permission' && uuid.test(fields.question_id))
           permissions.add(fields.question_id);
         if (type === 'question.resolved') permissions.delete(fields.question_id);
@@ -145,7 +174,7 @@ export class OwnerRelay {
     if (this.#historyOnly)
       this.#relay.send?.('caps', {
         mode: 'project',
-        supports: ['sessions.list', 'session.select', 'history'],
+        supports: ['sessions.list', 'session.select', 'subscribe', 'history', 'history.done'],
         live_sessions_only: true,
         readonly: true,
         readonly_reason: row
@@ -159,13 +188,17 @@ export class OwnerRelay {
         supports: [
           'sessions.list',
           'session.select',
+          'subscribe',
           'history',
+          'history.done',
           ...(verified
             ? [
                 'run',
                 ...(row.worker.nativeTurns
                   ? [
                       ...windowControls.filter((k) => k !== 'background.stop' || row.lease.monitor),
+                      'session.view',
+                      'run.next',
                       'files.read.index',
                       'attachments',
                     ]
@@ -194,6 +227,7 @@ export class OwnerRelay {
     });
     this.#relay.send?.('status', {
       session: selected,
+      ...(row?.lease.route && row.lease.turn && {turn_id: row.lease.turn}),
       state: row ? row.worker.state() : this.#historyOnly || this.#nativeProject ? 'ready' : 'offline',
     });
   }
@@ -205,6 +239,7 @@ export class OwnerRelay {
         session: f.session,
         rid: f.rid,
         operation: f.type,
+        ...(f.type === 'answer' && {question_id: f.question_id}),
         code,
         delivery: 'rejected',
         message,
@@ -339,6 +374,7 @@ export class OwnerRelay {
           return reject('validation_error', 'Некорректная страница архива.');
         const rows = this.#owner.archivePage(f.cursor || '');
         return reply('sessions', {
+          rid: f.rid,
           selected,
           archived: true,
           append: !!f.cursor,
@@ -363,6 +399,7 @@ export class OwnerRelay {
       if (f.archived || f.cursor)
         return reject('unsupported', 'Координатор пока показывает только подключённые разговоры.');
       return reply('sessions', {
+        rid: f.rid,
         selected,
         archived: !!f.archived,
         append: false,
@@ -372,9 +409,16 @@ export class OwnerRelay {
           : live
               .filter((session) => session !== this.#creating?.child && !this.#owner.archived(session))
               .map((session) => {
-                const {worker} = this.#workers.get(session);
+                const {worker, lease} = this.#workers.get(session);
+                const unconfirmed = this.#owner.outstanding(lease);
                 return {
                   session,
+                  ...(lease.turn && {turn_id: lease.turn}),
+                  ...(worker.nativeTurns && {
+                    pending_questions: lease.questions,
+                    unconfirmed,
+                    can_archive: !!lease.route && !lease.turn && lease.archiveReady === true && lease.questions === 0 && unconfirmed === 0,
+                  }),
                   title: worker.title,
                   current: session === selected,
                   state: worker.state(),
@@ -492,12 +536,10 @@ export class OwnerRelay {
           rid: f.rid,
           client_id: f.client_id,
           turn_id: '',
-          status:
-            voice?.state === 'queued'
-              ? 'queued'
-              : voice?.state === 'uncertain' && target?.lease.voiceClaims.has(f.client_id)
-                ? 'awaitingReceipt'
-                : 'unknown',
+          // The original live worker still owns this admission. It is not a
+          // confirmed turn until settle; a replacement has no such claim.
+          status: voice?.state === 'queued' || (voice?.state === 'uncertain' && target?.lease.voiceClaims.has(f.client_id))
+            ? 'queued' : 'unknown',
         });
     }
     if (!target) return reject('agent_offline', 'Выбранное окно pi не подключено.');
@@ -524,12 +566,18 @@ export class OwnerRelay {
           'unsupported',
           'Эта версия координатора принимает только адресные текстовые задачи с вложениями.'
         );
+      const separate = f.intent !== undefined || f.expected_turn !== undefined;
+      if (separate && (!target.worker.nativeTurns || f.intent !== 'next' ||
+          typeof f.expected_turn !== 'string' || !f.expected_turn.trim() || f.expected_turn.length > 512))
+        return reject('invalid_frame', 'Нужны способ отправки и идентификатор хода.');
       const intent = target.worker.prepare(f);
       if (target.worker.nativeNext && !target.worker.nativeTurns && intent?.kind === 'correction')
         return reject('unsupported', 'Уточнение текущего хода пока недоступно через координатор.');
       if (!intent || intent.payload.client !== (f.voice_job_id ? f.client_id : f.rid))
         return reject('validation_error', 'Не удалось проверить адрес задачи.');
-      const state = this.#owner.enqueue(session, intent.kind, intent.payload);
+      const state = this.#owner.enqueue(session, separate ? 'next' : intent.kind,
+        separate ? {...intent.payload, afterTurn: f.expected_turn} : intent.payload);
+      if (state === 'stale_turn') return reject(state, 'Ход изменился. Проверьте разговор.');
       if (state === 'updating') return reject('updating', 'Идёт обновление. Задача не принята.');
       if (state === 'queued' || state === 'bound_elsewhere') {
         if (f.voice_job_id) reply('voice.queued', {session, rid: f.rid, client_id: f.client_id});
@@ -555,10 +603,8 @@ export class OwnerRelay {
     }
     if (target.worker.nativeTurns && f.type === 'cancel') {
       const turn = target.lease.turn;
-      if (!turn || (f.expected_turn !== undefined && f.expected_turn !== turn))
-        return reject('stale_turn', 'Исходный ход уже не активен.');
-      // Do not let asynchronous validation at the window cancel a later turn.
-      f = {...f, expected_turn: turn};
+      if (!turn || f.expected_turn !== turn || f.scope !== 'turn' || !uuid.test(f.rid))
+        return reject('stale_turn', 'Исходный ход уже не активен или не указан.');
     }
     // Never let an old worker impersonate the newly selected session. The reply closure
     // is also scoped by Relay to the authenticated connection on which f arrived.
@@ -572,6 +618,10 @@ export class OwnerRelay {
           : epoch !== this.#selectionEpoch || this.#owner.list().selected !== session)
       )
         return false;
+      if (type === 'message' && !(fields = this.#owner.echo(target.lease, fields))) return false;
+      if (type === 'error') fields = {...fields, operation:f.type,
+        ...(f.type === 'answer' && {question_id:f.question_id})};
+      if (fields.view) fields = {...fields, view: this.#projection(target.lease, fields.view)};
       return reply(type, {...fields, v: 1, type, session});
     });
   }

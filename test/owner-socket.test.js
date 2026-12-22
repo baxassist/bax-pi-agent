@@ -11,6 +11,7 @@ import {fileURLToPath} from 'node:url';
 import {tmpdir} from 'node:os';
 import {setTimeout as delay} from 'node:timers/promises';
 import {WebSocketServer} from 'ws';
+import {dispatchProof} from '../queue-payload.js';
 import {endpoint, jsonWire, proof} from '../owner-socket.js';
 
 // A real independent Node owner and real sockets; both worker reports and the relay
@@ -85,7 +86,7 @@ test('private socket owner: restart before pull, reconnect B then A, single HMAC
     const send = jsonWire(socket, (msg) => messages.push(msg));
     const challenge = await wait(() => messages.find((m) => m.event === 'challenge'));
     assert.equal(challenge.version,manifest.version,'owner reports its actual package, not the launcher version');
-    send({op: 'attach', session, proof: proof(secret, challenge.nonce, session)});
+    send({op: 'attach', session, native_turns: true, native_next: true, proof: proof(secret, challenge.nonce, session)});
     if (secret !== config.secret) {
       await closed;
       assert(!messages.some((m) => m.event === 'attached'));
@@ -113,8 +114,43 @@ test('private socket owner: restart before pull, reconnect B then A, single HMAC
     await worker(randomUUID(), 'wrong');
     await wait(() => frames.some((f) => f.type === 'session.changed' && f.session === A));
     assert.equal(connections, 1);
-    wire('run', {rid, session: A, text: '/bax-next originally A'});
+    // A report prepared before asynchronous route verification can arrive after
+    // a newer live projection. Owner revision numbers must not revive old rights.
+    const latest = {epoch:randomUUID(), revision:4, state:'busy', turn_id:'T', actions:['run'], question:null, failures:[]};
+    const stale = {...latest, revision:3, state:'waiting', actions:['run','answer'],
+      question:{kind:'permission', question_id:randomUUID()}};
+    await a.ask('live', {type:'session.view',fields:{view:latest}});
+    await a.ask('report', {state:{...state, turn:'T', view:stale}});
+    const task = {rid, session: A, text: 'originally A', intent: 'next', expected_turn: 'T'};
+    for (const extra of [{expected_turn: 'T'}, {intent: 'next'}, {intent: 'next', expected_turn: 'other'},
+      {intent: 'next', expected_turn: true}, {intent: 'invalid', expected_turn: 'T'}]) {
+      const id = randomUUID();
+      wire('run', {session: A, rid: id, text: task.text, ...extra});
+      const answer = await wait(() => frames.find((f) => f.rid === id));
+      assert.equal(answer.delivery, 'rejected');
+    }
+    wire('run', {session: A, rid: randomUUID(), text: '/bax-next literal'});
     await wait(() => a.messages.some((m) => m.event === 'wake'));
+    const literal = await a.ask('claim', {kind: 'correction'});
+    assert.equal(literal.text, '/bax-next literal');
+    assert.equal(await a.ask('settle', {receipt: {...literal, proof: dispatchProof(literal)}, outcome: 'accepted'}), true);
+    wire('run', task);
+    await wait(() => frames.some((f) => f.rid === rid && f.type === 'run.queued'));
+    assert.equal(await a.ask('claim', {kind: 'next'}), null);
+    const snapshots = frames.filter(f => f.session === A && f.type === 'session.view');
+    assert(snapshots.length > 0);
+    assert(snapshots.every(f => f.view.question === null && !f.view.actions.includes('answer')));
+    const job = randomUUID(), client_id = randomUUID(), generation = randomUUID();
+    wire('run', {rid: job, voice_job_id:job, session:A, client_id, text:'voice'});
+    await wait(() => frames.some(f => f.rid === job && f.type === 'voice.queued'));
+    const voice = await a.ask('claim', {kind:'correction'});
+    assert.equal(voice.client, client_id);
+    wire('voice.status', {rid:generation, session:A, client_id, turn_id:''});
+    const probe = await wait(() => frames.find(f => f.rid === generation));
+    assert.equal(probe.type, 'voice.status');
+    assert.equal(probe.status, 'queued');
+    assert.equal(probe.turn_id, '');
+    assert.equal(await a.ask('settle', {receipt:{...voice,turn_id:randomUUID(),proof:dispatchProof(voice)},outcome:'accepted'}), true);
     first.child.kill('SIGKILL');
     await first.exit;
     await Promise.all([a.closed, b.closed]);
@@ -124,8 +160,14 @@ test('private socket owner: restart before pull, reconnect B then A, single HMAC
     assert.equal(await b2.ask('claim', {kind: 'next'}), null);
     const a2 = await worker(A);
     await a2.ask('report', {state});
+    for (const fields of [{}, {intent: 'next', expected_turn: 'other'}]) {
+      const start = frames.length;
+      wire('run', {rid, session: A, text: task.text, ...fields});
+      await wait(() => frames.slice(start).some((f) => f.rid === rid && f.code === 'idempotency_conflict'));
+    }
     const receipt = await a2.ask('claim', {kind: 'next'});
-    assert.equal(receipt.text, '/bax-next originally A');
+    assert.equal(receipt.text, task.text);
+    assert.equal(receipt.afterTurn, 'T');
     second.child.kill('SIGKILL');
     await second.exit;
     await Promise.all([a2.closed, b2.closed]);
@@ -136,7 +178,7 @@ test('private socket owner: restart before pull, reconnect B then A, single HMAC
     await b3.ask('report', {state});
     await wait(() => frames.filter((f) => f.type === 'auth').length === 3);
     assert.equal(connections, 3);
-    wire('run', {rid, session: A, text: '/bax-next originally A'});
+    wire('run', task);
     await wait(() => frames.some((f) => f.type === 'error' && f.delivery === 'unknown' && f.rid === rid));
     assert.equal(await a3.ask('claim', {kind: 'next'}), null);
     assert.deepEqual(await b3.ask('unconfirmed', {}), []);
@@ -164,6 +206,7 @@ test('private socket owner: restart before pull, reconnect B then A, single HMAC
     b3.socket.end();
     await b3.closed;
     assert.deepEqual(await third.exit, [0, null]);
+    await assert.rejects(lstat(dirname(path)), {code: 'ENOENT'});
   } finally {
     for (const s of sockets) s.destroy();
     for (const {child, exit} of children) {
@@ -173,6 +216,5 @@ test('private socket owner: restart before pull, reconnect B then A, single HMAC
     for (const ws of server.clients) ws.terminate();
     await new Promise((r) => server.close(r));
     await rm(directory, {recursive: true, force: true});
-    await assert.rejects(lstat(dirname(path)), {code: 'ENOENT'});
   }
 });

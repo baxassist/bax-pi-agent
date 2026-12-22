@@ -303,6 +303,7 @@ for (const [projectLocal, coordinated] of [
             rid: randomUUID(),
             question_id: question.question_id,
             verdict: 'choice',
+            remember: false,
             option: 'Сейчас',
           })
         );
@@ -451,7 +452,7 @@ for (const [projectLocal, coordinated] of [
         rpc('/bax-update');
         await wait(() => notice('Эта ревизия уже не загрузилась'), 'no retry of failed candidate');
         const next = randomUUID();
-        peer.send(JSON.stringify({v: 1, type: 'run', session, rid: next, text: '/bax-next После возврата'}));
+        peer.send(JSON.stringify({v: 1, type: 'run', session, rid: next, text: 'После возврата'}));
         await wait(
           () => frames.some((f) => f.type === 'run.received' && f.rid === next),
           'old window can receive new task'

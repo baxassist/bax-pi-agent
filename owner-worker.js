@@ -3,6 +3,7 @@
 // do not silently reconnect a pending claim or turn a reader into a worker.
 import {createConnection} from 'node:net';
 import {randomUUID} from 'node:crypto';
+import {workerMessage} from './conversation.js';
 import {windowControls} from './project-commands.js';
 import {endpoint, jsonWire, proof} from './owner-wire.js';
 
@@ -78,7 +79,8 @@ export async function connectWorker(
           isCurrent: () => ready && !socket.destroyed,
           closed,
           close: stop,
-          live: (type, fields) => ready && send({op: 'live', id: randomUUID(), type, fields}),
+          live: (type, fields) => ready && send({op: 'live', id: randomUUID(), type,
+            fields: type === 'message' ? workerMessage(fields) : fields}),
           report: (state) => ask('report', {state}),
           update: (begin) => ask('update', {begin}),
           claim: (kind) => ask('claim', {kind}),
@@ -93,14 +95,16 @@ export async function connectWorker(
         const f = msg.frame;
         if (readHistory && f.session === session && ['subscribe', 'history'].includes(f.type)) {
           for (const row of readHistory(f))
-            if (!send({op: 'reply', request: msg.id, type: 'message', fields: {...row, history_rid: f.rid}}))
+            if (!send({op: 'reply', request: msg.id, type: 'message', fields: {...workerMessage(row), history_rid: f.rid}}))
               return;
+          const state = f.type === 'subscribe' ? lifecycle.historyState?.() : undefined;
+          if (state?.prefix && !send({op:'reply', request:msg.id, type:'delta', fields:{...state.prefix, history_rid:f.rid}})) return;
           send({
             op: 'reply',
             request: msg.id,
             last: true,
             type: 'history.done',
-            fields: {history_rid: f.rid},
+            fields: {history_rid: f.rid, view: state?.view},
           });
           lifecycle.afterHistory?.();
           return;

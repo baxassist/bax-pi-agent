@@ -20,6 +20,7 @@ export function windowTitle(value) {
   return title && Array.from(title).length <= 100 ? title : null;
 }
 export const projectLive = [
+  'session.view',
   'delta',
   'message',
   'done',

@@ -106,8 +106,10 @@ test('restored voice status never guesses completion or replays an unknown turn'
   );
   assert.equal(voice.admit(f), true);
   voice.start(f.client_id);
-  const turn = voice.lookup(f).turn_id;
-  assert.ok(turn);
+  assert.equal(voice.lookup(f).status, 'queued');
+  const turn = randomUUID();
+  voice.start(f.client_id, turn);
+  assert.equal(voice.lookup(f).turn_id, turn);
   voice.restore(entries);
   assert.equal(voice.lookup(f).status, 'unknown');
   assert.equal(voice.admit(f), false);
