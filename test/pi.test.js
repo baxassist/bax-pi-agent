@@ -12,7 +12,23 @@ import {createServer} from 'node:http';
 import {setTimeout as delay} from 'node:timers/promises';
 import {WebSocketServer} from 'ws';
 import {bindingFile, parseRegistration, save} from '../registration.js';
-import {deliveredChoice, page, taskContent} from '../conversation.js';
+import {deliveredChoice, page, taskContent, hasUnresolvedIntent} from '../conversation.js';
+
+test('session replacement requires exact string IDs in the native intent journal', () => {
+  const rid = randomUUID();
+  const intent = {type: 'custom', customType: 'bax.pi.intent', data: {rid}};
+  const echo = {type: 'custom_message', customType: 'bax.pi.task', details: {rid}};
+  const reject = {type: 'custom', customType: 'bax.pi.rejected', data: {rid}};
+  for (const invalid of [undefined, null, [rid], 0, true, '']) {
+    assert.equal(hasUnresolvedIntent([{...intent, data: {rid: invalid}}]), true);
+    assert.equal(hasUnresolvedIntent([intent, {...echo, details: {rid: invalid}}]), true);
+    assert.equal(hasUnresolvedIntent([intent, {...reject, data: {rid: invalid}}]), true);
+  }
+  assert.equal(hasUnresolvedIntent([intent, {...echo, details: {rid: randomUUID()}}]), true);
+  assert.equal(hasUnresolvedIntent([intent, echo]), false);
+  assert.equal(hasUnresolvedIntent([intent, reject]), false);
+  assert.equal(hasUnresolvedIntent([echo, intent]), true);
+});
 
 test('manual resolution, a foreign entry or ambiguous evidence cannot acknowledge a choice', () => {
   const question_id = randomUUID();
@@ -580,6 +596,7 @@ test(
     const mobileChoice = {
       session,
       question_id: q.question_id,
+      remember: false,
       verdict: 'choice',
       option: 'Завтра',
     };
@@ -615,7 +632,13 @@ test(
     nextTool = {name: 'write', arguments: JSON.stringify({path: 'blocked.swift', content: 'must not run'})};
     send('run', {session, rid: randomUUID(), text: 'Controlled gate'});
     const gate = await wait((f) => f.type === 'question' && f.kind === 'permission');
-    send('answer', {session, rid: randomUUID(), question_id: gate.question_id, verdict: 'deny'});
+    for (const extra of [{}, {remember:null}, {remember:0}, {remember:true}, {remember:false, option:'unexpected'}]) {
+      const rid = randomUUID();
+      send('answer', {session, rid, question_id: gate.question_id, verdict:'allow', ...extra});
+      await wait(f => f.type === 'error' && f.rid === rid && f.question_id === gate.question_id && f.delivery === 'rejected');
+      assert(!received.some(f => f.type === 'question.resolved' && f.question_id === gate.question_id));
+    }
+    send('answer', {session, rid: randomUUID(), question_id: gate.question_id, remember:false, verdict: 'deny'});
     await wait((f) => f.type === 'question.resolved' && f.question_id === gate.question_id);
     await assert.rejects(stat(join(cwd, 'blocked.swift')), {code: 'ENOENT'});
     const running = received.flatMap(f => f.view?.steps ?? []).find(s => s.file === 'blocked.swift' && s.state === 'running');
@@ -657,7 +680,7 @@ test(
       client_id: voiceClient,
       text: 'Голосовое уточнение',
     });
-    send('answer', {session, rid: randomUUID(), question_id: gate.question_id, verdict: 'allow'});
+    send('answer', {session, rid: randomUUID(), question_id: gate.question_id, remember:false, verdict: 'allow'});
     await here((f) => f.type === 'error' && f.question_id === gate.question_id);
     assert.ok(
       !received
@@ -665,7 +688,7 @@ test(
         .some((f) => f.type === 'question.resolved' && f.question_id === paused.question_id)
     );
     const before = requests.length;
-    send('answer', {session, rid: randomUUID(), question_id: paused.question_id, verdict: 'deny'});
+    send('answer', {session, rid: randomUUID(), question_id: paused.question_id, remember:false, verdict: 'deny'});
     await here((f) => f.type === 'run.received' && f.rid === correction);
     const bound = await here((f) => f.type === 'voice.accepted' && f.rid === spoken);
     await here((f) => f.type === 'done' && f.turn_id === bound.turn_id);
@@ -786,6 +809,7 @@ test(
       session,
       rid: randomUUID(),
       question_id: one.question_id,
+      remember: false,
       verdict: 'choice',
       option: 'Дома',
     });
@@ -938,7 +962,7 @@ test(
         f.current_effort === 'off'
     );
     for (const [question_id, option] of [[q.question_id, mobileChoice.option], [one.question_id, 'Дома'], [two.question_id, 'Утром']]) {
-      send('answer', {session, question_id, verdict: 'choice', option});
+      send('answer', {session, question_id, remember:false, verdict: 'choice', option});
       const replay = await reopened(f => f.question_id === question_id && ['error', 'question.resolved'].includes(f.type));
       assert.equal(replay.type, 'question.resolved');
       assert.equal(replay.delivery, 'accepted');

@@ -260,6 +260,7 @@ for (const projectLocal of [false, true])
             rid: randomUUID(),
             question_id: question.question_id,
             verdict: 'choice',
+            remember: false,
             option: 'Сейчас',
           })
         );

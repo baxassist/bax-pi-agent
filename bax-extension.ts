@@ -10,7 +10,7 @@ import { Type as Type2 } from "typebox";
 // package.json
 var package_default = {
   name: "bax-pi-agent",
-  version: "0.1.20",
+  version: "0.1.21",
   description: "Connect an open pi conversation to Бакс",
   type: "module",
   license: "Apache-2.0",
@@ -414,6 +414,23 @@ async function outputPictures(cwd, parts) {
 import { mkdir as mkdir2, mkdtemp, writeFile as writeFile2 } from "node:fs/promises";
 import { join as join2 } from "node:path";
 var task = "bax.pi.task";
+function hasUnresolvedIntent(entries) {
+  const pending = /* @__PURE__ */ new Set();
+  for (const entry2 of entries) {
+    const intent = entry2.type === "custom" && entry2.customType === "bax.pi.intent";
+    const rejected = entry2.type === "custom" && entry2.customType === "bax.pi.rejected";
+    const echo = entry2.type === "custom_message" && entry2.customType === task;
+    if (!intent && !rejected && !echo) continue;
+    const rid = (echo ? entry2.details : entry2.data)?.rid;
+    if (typeof rid !== "string" || !uuid.test(rid)) {
+      if (intent) return true;
+      continue;
+    }
+    if (intent) pending.add(rid);
+    else pending.delete(rid);
+  }
+  return pending.size !== 0;
+}
 var supports = [
   "subscribe",
   "history",
@@ -1244,17 +1261,7 @@ function extension_default(pi) {
     stats();
   }
   function replacementIsSafe(c) {
-    const unresolved = /* @__PURE__ */ new Set();
-    for (const entry2 of branch()) {
-      if (entry2.type === "custom") {
-        const data = entry2.data;
-        if (entry2.customType === "bax.pi.intent" && uuid.test(data?.rid)) unresolved.add(data.rid);
-        if (entry2.customType === "bax.pi.rejected" && uuid.test(data?.rid)) unresolved.delete(data.rid);
-      }
-      if (entry2.type === "custom_message" && entry2.customType === task && uuid.test(entry2.details?.rid))
-        unresolved.delete(entry2.details.rid);
-    }
-    return c.sessionManager.getSessionId() === session && c.isIdle() && !c.hasPendingMessages() && !runId && !pending.size && !later.size && !corrections.size && !questions.size && !approval && !compacting && !changingModel && !unresolved.size && ![...voice.jobs.values()].some((job) => ["queued", "inProgress", "unknown"].includes(job.status));
+    return c.sessionManager.getSessionId() === session && c.isIdle() && !c.hasPendingMessages() && !runId && !pending.size && !later.size && !corrections.size && !questions.size && !approval && !settling && !compacting && !changingModel && !hasUnresolvedIntent(branch()) && ![...voice.jobs.values()].some((job) => ["queued", "inProgress", "unknown"].includes(job.status));
   }
   function sameBinding(b, config, id) {
     return b && !b.mode && b.session_id === id && b.agent === config.agent && b.install_id === config.install_id && b.key_id === config.key_id && b.url === config.url;
@@ -1831,18 +1838,21 @@ function extension_default(pi) {
         return;
       }
       case "answer": {
+        if (f.remember !== false || typeof f.question_id !== "string" || !uuid.test(f.question_id))
+          return reject("Нужен однократный ответ с ID вопроса.");
         if (approval?.card.question_id === f.question_id && approval) {
-          if (f.remember || !["allow", "deny"].includes(f.verdict)) return reject("Нужен однократный ответ.");
+          if (!["allow", "deny"].includes(f.verdict) || f.option !== void 0 && f.option !== "")
+            return reject("Нужен однократный ответ.");
           approval.finish(f.verdict === "allow");
           return;
         }
         const q = questions.get(f.question_id);
         if (f.rid === void 0) f = { ...f, rid: f.question_id };
-        if (!q && uuid.test(f.question_id) && uuid.test(f.rid) && f.verdict === "choice" && typeof f.option === "string" && f.option.trim() && f.option.length <= 8e3 && deliveredChoice(branch(), f.question_id, f.option)) {
+        if (!q && typeof f.rid === "string" && uuid.test(f.rid) && f.verdict === "choice" && typeof f.option === "string" && f.option.trim() && f.option.length <= 8e3 && deliveredChoice(branch(), f.question_id, f.option)) {
           send("question.resolved", { question_id: f.question_id, delivery: "accepted" });
           return;
         }
-        if (!q || f.verdict !== "choice" || typeof f.option !== "string" || !f.option.trim() || f.option.length > 8e3 || !uuid.test(f.rid))
+        if (!q || f.verdict !== "choice" || typeof f.option !== "string" || !f.option.trim() || f.option.length > 8e3 || typeof f.rid !== "string" || !uuid.test(f.rid))
           return reject("Нет такого открытого вопроса или ответа.");
         if (answerIntents.has(q.question_id)) {
           if (viewEnabled) respond("session.view", { view: snapshot(true) });
@@ -2113,7 +2123,7 @@ function extension_default(pi) {
       if (!option?.trim() || owner !== identity || thread !== session || !questions.has(q.question_id))
         return;
       await frame(
-        { type: "answer", session, rid: randomUUID4(), question_id: q.question_id, verdict: "choice", option },
+        { type: "answer", session, rid: randomUUID4(), question_id: q.question_id, remember: false, verdict: "choice", option },
         (type, fields) => {
           if (type === "error") c.ui.notify(fields.message, "error");
         }

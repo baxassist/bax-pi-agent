@@ -5,6 +5,25 @@ import {mkdir, mkdtemp, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 
 export const task = 'bax.pi.task';
+
+// A damaged intent cannot prove that replacing the native session is safe.
+export function hasUnresolvedIntent(entries) {
+  const pending = new Set();
+  for (const entry of entries) {
+    const intent = entry.type === 'custom' && entry.customType === 'bax.pi.intent';
+    const rejected = entry.type === 'custom' && entry.customType === 'bax.pi.rejected';
+    const echo = entry.type === 'custom_message' && entry.customType === task;
+    if (!intent && !rejected && !echo) continue;
+    const rid = (echo ? entry.details : entry.data)?.rid;
+    if (typeof rid !== 'string' || !uuid.test(rid)) {
+      if (intent) return true;
+      continue;
+    }
+    if (intent) pending.add(rid);
+    else pending.delete(rid);
+  }
+  return pending.size !== 0;
+}
 export const supports = [
   'subscribe',
   'history',
