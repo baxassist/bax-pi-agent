@@ -246,6 +246,12 @@ export class OwnerRelay {
       });
     if (typeof f.type === 'string' && f.type.startsWith('managed.'))
       return reject('unsupported', 'Внутренняя команда окна.');
+    if (['session.select', 'session.close', 'session.rename'].includes(f.type) &&
+        (typeof f.rid !== 'string' || !f.rid.trim() || typeof f.session !== 'string' || !f.session.trim() ||
+         typeof f.expected_session !== 'string' ||
+         ((f.type === 'session.select' || 'archived' in f) && typeof f.archived !== 'boolean') ||
+         (f.session === 'new' && (f.type !== 'session.select' || f.archived))))
+      return reject('validation_error', 'Некорректный адрес запроса или признак архива.');
     const restoreClosed =
       f.type === 'session.select' &&
       f.archived === true &&
@@ -447,7 +453,7 @@ export class OwnerRelay {
         return reject('stale_request', 'Команда уже учтена. Проверьте архив.');
       return target.worker.frame(f, (type, fields) => {
         if (this.#workers.get(f.session) !== target || fields.rid !== f.rid) return false;
-        if (type === 'error') return reply(type, {...fields, session: f.session});
+        if (type === 'error') return reply(type, {...fields, session: f.session, operation:f.type});
         if (
           type !== 'archive.ready' ||
           target.lease.route?.branch !== branch ||
@@ -486,7 +492,7 @@ export class OwnerRelay {
         return reject('stale_request', 'Повтор имени не применён. Проверьте каталог.');
       return target.worker.frame({...f, title}, (type, fields) => {
         if (this.#workers.get(f.session) !== target || fields.rid !== f.rid) return false;
-        if (type === 'error') return reply(type, {...fields, session: f.session});
+        if (type === 'error') return reply(type, {...fields, session: f.session, operation:f.type});
         if (type !== 'session.renamed' || fields.title !== title) return false;
         target.worker.title = title;
         reply(type, {session: f.session, rid: f.rid, title});

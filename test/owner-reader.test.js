@@ -117,7 +117,7 @@ test('history grant is invisible to old pi; two readers cannot write or leak bac
       );
     }
     const select = randomUUID();
-    send('session.select', {session: B, expected_session: A, rid: select});
+    send('session.select', {session: B, expected_session: A, archived:false, rid: select});
     await wait(() => messages.some((f) => f.type === 'history.done' && f.history_rid === select));
     assert.deepEqual(
       messages

@@ -194,7 +194,7 @@ test('private socket owner: restart before pull, reconnect B then A, single HMAC
       false
     );
     assert.deepEqual(await a3.ask('unconfirmed', {}), [intent]);
-    wire('session.select', {session: B, expected_session: A, rid: 'pickB'});
+    wire('session.select', {session: B, expected_session: A, archived:false, rid: 'pickB'});
     await wait(() => frames.some((f) => f.type === 'session.changed' && f.rid === 'pickB'));
     a3.socket.end();
     await a3.closed;

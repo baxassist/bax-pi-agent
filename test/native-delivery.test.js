@@ -159,7 +159,7 @@ test(
     }
     async function pick(from, to) {
       const rid = randomUUID();
-      wire('session.select', {session: to, expected_session: from, rid});
+      wire('session.select', {session: to, expected_session: from, archived:false, rid});
       await until(
         () => frames.find((f) => f.type === 'session.changed' && f.rid === rid && f.session === to),
         'select'

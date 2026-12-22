@@ -105,7 +105,15 @@ test('one HMAC relay for two workers: switch busy A to B, late frames do not lea
   lateReply = undefined;
   send('history', {session: 'A', rid: 'readA'});
   await wait(() => lateReply);
-  send('session.select', {session: 'B', expected_session: 'A', rid: 'selectB'});
+  for (const archived of [undefined, null, 0, 'false']) {
+    const rid = randomUUID();
+    send('session.select', {session:'B', expected_session:'A', rid, archived});
+    const error = await response('error', rid);
+    assert.equal(error.operation, 'session.select');
+    assert.equal(error.session, 'B');
+    assert(!frames.some((f) => f.type === 'session.changed' && f.rid === rid));
+  }
+  send('session.select', {session: 'B', expected_session: 'A', archived:false, rid: 'selectB'});
   assert.equal((await response('session.changed', 'selectB')).session, 'B');
   assert.equal(lateReply('message', {text: 'late A'}), false);
   lateReply = undefined;
