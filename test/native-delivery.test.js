@@ -154,7 +154,7 @@ test(
     async function enqueue(session, rid, text) {
       const from = frames.length;
       wire('run', {session, rid, text});
-      wire('sessions.list', {});
+      wire('sessions.list', {archived: false});
       await until(() => frames.slice(from).some((f) => f.type === 'sessions'), 'enqueue barrier');
     }
     async function pick(from, to) {

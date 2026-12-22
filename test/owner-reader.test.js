@@ -88,7 +88,7 @@ test('history grant is invisible to old pi; two readers cannot write or leak bac
     assert(!bad.worker.online);
     const caps = await wait(() => messages.find((f) => f.type === 'caps'));
     assert.equal(caps.readonly, true);
-    send('sessions.list', {});
+    send('sessions.list', {archived: false});
     const listed = await wait(() => messages.find((f) => f.type === 'sessions'));
     assert.equal(listed.items.find((row) => row.session === A).state, 'busy');
     b.worker.live('status', {state: 'busy'});
@@ -96,7 +96,7 @@ test('history grant is invisible to old pi; two readers cannot write or leak bac
       const updated = messages.some(
         (f) => f.type === 'sessions' && f.items.some((row) => row.session === B && row.state === 'busy')
       );
-      if (!updated) send('sessions.list', {});
+      if (!updated) send('sessions.list', {archived: false});
       return updated;
     });
     for (const type of [

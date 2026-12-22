@@ -365,13 +365,15 @@ export class OwnerRelay {
     if (this.#creating && f.session === this.#creating.child)
       return reject('busy', 'Новый разговор ещё не подтверждён.');
     if (f.type === 'sessions.list') {
+      if (typeof f.archived !== 'boolean' ||
+          (f.rid !== undefined && (typeof f.rid !== 'string' || !uuid.test(f.rid))) ||
+          (f.cursor !== undefined && (typeof f.cursor !== 'string' || !uuid.test(f.cursor))))
+        return reject('validation_error', 'Некорректный запрос списка сессий.');
       if (
         f.archived &&
         !this.#historyOnly &&
         [...this.#workers.values()].some((w) => w.worker.nativeTurns && w.lease.route)
       ) {
-        if (f.cursor && !uuid.test(f.cursor))
-          return reject('validation_error', 'Некорректная страница архива.');
         const rows = this.#owner.archivePage(f.cursor || '');
         return reply('sessions', {
           rid: f.rid,
@@ -462,7 +464,7 @@ export class OwnerRelay {
         this.#announce(f.rid);
         if (fields.resumeProfile)
           target.worker.frame({type: 'managed.archived', session: f.session, rid: f.rid}, () => false);
-        return this.#onFrame({type: 'sessions.list'}, reply);
+        return this.#onFrame({type: 'sessions.list', archived: false}, reply);
       });
     }
     if (f.type === 'session.rename') {
@@ -488,7 +490,7 @@ export class OwnerRelay {
         if (type !== 'session.renamed' || fields.title !== title) return false;
         target.worker.title = title;
         reply(type, {session: f.session, rid: f.rid, title});
-        return this.#onFrame({type: 'sessions.list'}, reply);
+        return this.#onFrame({type: 'sessions.list', archived: false}, reply);
       });
     }
     if (f.type === 'session.select') {

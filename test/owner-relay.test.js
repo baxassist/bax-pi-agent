@@ -84,7 +84,14 @@ test('one HMAC relay for two workers: switch busy A to B, late frames do not lea
   b.report(trust);
   bridge.start();
   assert.equal((await response('session.changed')).session, 'A');
-  send('sessions.list', {});
+  for (const fields of [{}, {archived: null}, {archived: 0}, {archived: false, cursor: null}]) {
+    const rid = randomUUID();
+    send('sessions.list', {...fields, rid});
+    assert.equal((await response('error', rid)).operation, 'sessions.list');
+  }
+  const listRid = randomUUID();
+  send('sessions.list', {archived: false, rid: listRid});
+  assert.equal((await response('sessions', listRid)).archived, false);
   assert.deepEqual(
     (await response('sessions')).items.map((i) => i.session),
     ['A', 'B']
