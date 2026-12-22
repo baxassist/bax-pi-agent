@@ -971,7 +971,8 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       case 'answer': {
-        if (f.remember !== false || !uuid.test(f.question_id)) return reject('Нужен однократный ответ с ID вопроса.');
+        if (f.remember !== false || typeof f.question_id !== 'string' || !uuid.test(f.question_id))
+          return reject('Нужен однократный ответ с ID вопроса.');
         if (approval?.card.question_id === f.question_id && approval) {
           if (!['allow', 'deny'].includes(f.verdict) || (f.option !== undefined && f.option !== ''))
             return reject('Нужен однократный ответ.');
@@ -982,7 +983,7 @@ export default function (pi: ExtensionAPI) {
         // Legacy iOS identifies a choice by its card only. Use that card's own
         // UUID as the stable delivery id; never infer a question from selection.
         if (f.rid === undefined) f = {...f, rid: f.question_id};
-        if (!q && uuid.test(f.question_id) && uuid.test(f.rid) && f.verdict === 'choice' &&
+        if (!q && typeof f.rid === 'string' && uuid.test(f.rid) && f.verdict === 'choice' &&
             typeof f.option === 'string' && f.option.trim() && f.option.length <= 8000 &&
             deliveredChoice(branch(), f.question_id, f.option)) {
           send('question.resolved', {question_id: f.question_id, delivery: 'accepted'});
@@ -994,7 +995,7 @@ export default function (pi: ExtensionAPI) {
           typeof f.option !== 'string' ||
           !f.option.trim() ||
           f.option.length > 8000 ||
-          !uuid.test(f.rid)
+          typeof f.rid !== 'string' || !uuid.test(f.rid)
         )
           return reject('Нет такого открытого вопроса или ответа.');
         const window = project,
@@ -1702,7 +1703,7 @@ export default function (pi: ExtensionAPI) {
       if (!option?.trim() || owner !== identity || thread !== session || !questions.has(q.question_id))
         return;
       await frame(
-        {type: 'answer', session, rid: randomUUID(), question_id: q.question_id, remember:false, verdict: 'choice', option},
+        {type: 'answer', session, rid: randomUUID(), question_id: q.question_id, remember: false, verdict: 'choice', option},
         (type: string, fields: any) => {
           if (type === 'error') c.ui.notify(fields.message, 'error');
         }
