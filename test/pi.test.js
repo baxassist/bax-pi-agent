@@ -12,7 +12,23 @@ import {createServer} from 'node:http';
 import {setTimeout as delay} from 'node:timers/promises';
 import {WebSocketServer} from 'ws';
 import {bindingFile, parseRegistration, save} from '../registration.js';
-import {deliveredChoice, page, taskContent} from '../conversation.js';
+import {deliveredChoice, page, taskContent, hasUnresolvedIntent} from '../conversation.js';
+
+test('session replacement requires exact string IDs in the native intent journal', () => {
+  const rid = randomUUID();
+  const intent = {type: 'custom', customType: 'bax.pi.intent', data: {rid}};
+  const echo = {type: 'custom_message', customType: 'bax.pi.task', details: {rid}};
+  const reject = {type: 'custom', customType: 'bax.pi.rejected', data: {rid}};
+  for (const invalid of [undefined, null, [rid], 0, true, '']) {
+    assert.equal(hasUnresolvedIntent([{...intent, data: {rid: invalid}}]), true);
+    assert.equal(hasUnresolvedIntent([intent, {...echo, details: {rid: invalid}}]), true);
+    assert.equal(hasUnresolvedIntent([intent, {...reject, data: {rid: invalid}}]), true);
+  }
+  assert.equal(hasUnresolvedIntent([intent, {...echo, details: {rid: randomUUID()}}]), true);
+  assert.equal(hasUnresolvedIntent([intent, echo]), false);
+  assert.equal(hasUnresolvedIntent([intent, reject]), false);
+  assert.equal(hasUnresolvedIntent([echo, intent]), true);
+});
 
 test('manual resolution, a foreign entry or ambiguous evidence cannot acknowledge a choice', () => {
   const question_id = randomUUID();

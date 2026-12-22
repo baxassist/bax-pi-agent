@@ -32,7 +32,7 @@ import {
   uuid,
 } from './registration.js';
 import {Voice} from './voice.js';
-import {assistantMetadata, deliveredChoice, materialize, message, page, supports, task, taskContent, toolStep} from './conversation.js';
+import {assistantMetadata, deliveredChoice, hasUnresolvedIntent, materialize, message, page, supports, task, taskContent, toolStep} from './conversation.js';
 import {files} from './project.js';
 import {PowerGuard} from './power.js';
 import {outputPictures} from './pictures.js';
@@ -343,19 +343,9 @@ export default function (pi: ExtensionAPI) {
       !approval && !questions.size && !pending.size && !publications.size && !changingModel && !compacting;
   }
   function replacementIsSafe(c: ExtensionContext) {
-    const unresolved = new Set<string>();
-    for (const entry of branch()) {
-      if (entry.type === 'custom') {
-        const data = entry.data as any;
-        if (entry.customType === 'bax.pi.intent' && uuid.test(data?.rid)) unresolved.add(data.rid);
-        if (entry.customType === 'bax.pi.rejected' && uuid.test(data?.rid)) unresolved.delete(data.rid);
-      }
-      if (entry.type === 'custom_message' && entry.customType === task && uuid.test(entry.details?.rid))
-        unresolved.delete(entry.details.rid);
-    }
     return c.sessionManager.getSessionId() === session && c.isIdle() && !c.hasPendingMessages() &&
       !runId && !pending.size && !later.size && !corrections.size && !questions.size && !approval &&
-      !compacting && !changingModel && !unresolved.size &&
+      !settling && !compacting && !changingModel && !hasUnresolvedIntent(branch()) &&
       ![...voice.jobs.values()].some((job: any) => ['queued', 'inProgress', 'unknown'].includes(job.status));
   }
   function sameBinding(b: any, config: DirectConfig, id: string) {
