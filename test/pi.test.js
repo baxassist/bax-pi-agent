@@ -230,7 +230,7 @@ test(
     peer.send(JSON.stringify({v:1,type:'sessions.list',archived:false}));
     const iosList = await wait(f=>f.type==='sessions'&&!f.rid);
     assert.equal(iosList.selected,oldSession);
-    const createRid=randomUUID().toUpperCase(); peer.send(JSON.stringify({v:1,type:'session.select',session:'new',expected_session:oldSession,rid:createRid,feed_prompt:'Начальная инструкция'}));
+    const createRid=randomUUID().toUpperCase(); peer.send(JSON.stringify({v:1,type:'session.select',session:'new',expected_session:oldSession,archived:false,rid:createRid,feed_prompt:'Начальная инструкция'}));
     const changed=await wait(f=>f.type==='session.changed'&&f.rid===createRid);
     assert.notEqual(changed.session,oldSession);
     assert.equal(peers.length,2,'native session replacement reconnects the same pi process');
@@ -242,7 +242,7 @@ test(
     const listAgain=randomUUID(); peer.send(JSON.stringify({v:1,type:'sessions.list',archived:false,session:changed.session,rid:listAgain}));
     const rows=await wait(f=>f.type==='sessions'&&f.rid===listAgain);
     assert.deepEqual(new Set(rows.items.map(item=>item.session)),new Set([oldSession,changed.session]));
-    const returnRid=randomUUID(); peer.send(JSON.stringify({v:1,type:'session.select',session:oldSession,expected_session:changed.session,rid:returnRid}));
+    const returnRid=randomUUID(); peer.send(JSON.stringify({v:1,type:'session.select',session:oldSession,expected_session:changed.session,archived:false,rid:returnRid}));
     const returned=await wait(f=>f.type==='session.changed'&&f.rid===returnRid);
     assert.equal(returned.session,oldSession);
     const restoredStats = await wait(f => f.type === 'stats' && f.session === oldSession && frames.indexOf(f) > frames.indexOf(returned));
@@ -266,7 +266,10 @@ test(
     }
     await command('session.rename',{session:randomUUID(),title:'Чужая'},'error');
     await command('session.rename',{...target,title:'я'.repeat(101)},'error');
-    await command('session.rename',{...target,title:'не\nстрока'},'error');
+    for (const title of ['не\nстрока','имя\n','имя\u007f','имя\u0085','имя\u2028','имя\u2029'])
+      await command('session.rename',{...target,title},'error');
+    const limit = '😀'.repeat(100);
+    assert.equal((await command('session.rename',{...target,title:`  ${limit}  `},'session.renamed')).title,limit);
     const renamed = await command('session.rename',{...target,title:'Заметки'},'session.renamed');
     assert.equal(renamed.session,changed.session);
     assert.equal(renamed.title,'Заметки');
@@ -278,7 +281,14 @@ test(
     const archived = await command('sessions.list',{archived:true});
     assert.equal(archived.archived,true);
     assert.deepEqual(archived.items.map(row=>row.title),['Заметки']);
-    await command('session.select',target,'error');
+    const denied = await command('session.select',{...target,archived:false},'error');
+    assert.equal(denied.operation,'session.select');
+    assert.equal(denied.session,target.session);
+    for (const archived of [undefined,null,0,'false']) {
+      const invalid = await command('session.select',{...target,archived},'error');
+      assert.equal(invalid.session,target.session);
+      assert.notEqual(invalid.code,'session_command_failed','reject incomplete command before SDK');
+    }
     const historyRid=randomUUID(); peer.send(JSON.stringify({v:1,type:'history',session:oldSession,rid:historyRid}));
     await wait(f=>f.type==='history.done'&&f.history_rid===historyRid);
     assert.ok(frames.some(f=>f.type==='message'&&f.history_rid===historyRid&&f.text==='Исходная история остаётся на месте'));
@@ -593,10 +603,11 @@ test(
     assert.ok(received.slice(0, received.indexOf(q)).some(f => f.type === 'message' &&
       f.message_id === intro.message_id && f.text === 'Уточню время.'), 'intermediate message before the tool asks');
     const blockedSelectRid = randomUUID(), framesBeforeBlockedSelection = received.length;
-    send('session.select', {session: 'new', expected_session: session, rid: blockedSelectRid});
+    send('session.select', {session: 'new', expected_session: session, archived:false, rid: blockedSelectRid});
     const blockedSelection = await wait((f) => f.type === 'error' && f.rid === blockedSelectRid);
     assert.equal(blockedSelection.delivery, 'rejected');
     assert.equal(blockedSelection.operation, 'session.select');
+    assert.equal(blockedSelection.session, 'new');
     assert.ok(!received.slice(framesBeforeBlockedSelection).some((f) => f.type === 'session.changed' && f.rid === blockedSelectRid),
       'an unresolved question blocks replacing the pi session');
     // Released iOS sends the saved decision with a question_id, but without a rid.

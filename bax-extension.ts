@@ -10,7 +10,7 @@ import { Type as Type2 } from "typebox";
 // package.json
 var package_default = {
   name: "bax-pi-agent",
-  version: "0.1.23",
+  version: "0.1.25",
   description: "Connect an open pi conversation to Бакс",
   type: "module",
   license: "Apache-2.0",
@@ -1502,6 +1502,8 @@ function extension_default(pi) {
     if (f.type === "error") return;
     const selectCurrent = ["session.select", "session.rename", "session.close"].includes(f.type);
     if (selectCurrent && f.expected_session !== session) return reject("Разговор изменился. Обновите список.");
+    if (selectCurrent && (typeof f.rid !== "string" || typeof f.session !== "string" || (f.type === "session.select" || "archived" in f) && typeof f.archived !== "boolean"))
+      return reject("Некорректный адрес запроса или признак архива.");
     if (replacingSession && ["session.rename", "session.close", "run", "model.set", "session.compact"].includes(f.type))
       return reject("Дождитесь завершения переключения.");
     const listCurrent = f.type === "sessions.list" && (!f.session || f.session === session);
@@ -1554,7 +1556,7 @@ function extension_default(pi) {
         if (!config || !uuid.test(f.rid) || !uuid.test(f.session)) return reject("Нужен точный ID сессии.");
         if (closing && f.session === session) return reject("Сначала переключитесь на другую сессию, затем отправьте эту в архив.");
         const title = typeof f.title === "string" ? f.title.trim() : "";
-        if (!closing && (!title || Array.from(title).length > 100 || /[\u0000-\u001f\u007f]/.test(title))) return reject("Укажите название до 100 символов в одну строку.");
+        if (!closing && (!title || Array.from(title).length > 100 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(f.title))) return reject("Укажите название до 100 символов в одну строку.");
         replacingSession = true;
         try {
           const path = await bindingFile(getAgentDir2(), ctx.cwd, f.session);
@@ -2035,7 +2037,7 @@ function extension_default(pi) {
         selectionReceipt = void 0;
         if (link?.send && session === action.expected_session)
           send("error", {
-            session: action.expected_session,
+            session: action.type === "new" ? "new" : action.target,
             rid: action.rid,
             operation: "session.select",
             delivery: "rejected",
