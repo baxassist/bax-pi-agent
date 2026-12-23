@@ -7,6 +7,15 @@ import {join} from 'node:path';
 
 export const task = 'bax.pi.task';
 
+// The intent and its receipts use the job UUID. Only the recording UUID
+// links a voice preview to its native user message, including after reload.
+function echoId(details) {
+  if (typeof details?.rid !== 'string' || !uuid.test(details.rid)) return;
+  if (!Object.hasOwn(details, 'voice_client')) return details.rid;
+  const client = details.voice_client;
+  if (typeof client === 'string' && uuid.test(client)) return client;
+}
+
 // A damaged intent cannot prove that replacing the native session is safe.
 export function hasUnresolvedIntent(entries) {
   const pending = new Set();
@@ -165,6 +174,8 @@ export function message(entry, index, session, {metadata, calls} = {}) {
   const interrupted = m.role === 'assistant' && m.stopReason === 'aborted';
   if (!text && !images.length && !interrupted) return null;
   const kind = remote ? 'user' : m.role;
+  const rid = remote && echoId(m.details);
+  const coordinated = remote && m.details && Object.hasOwn(m.details, 'coordinator_receipt');
   const row = {
     id: index + 1,
     message_id: meta?.message_id ?? `pi:${session}:${entryID}`,
@@ -173,14 +184,13 @@ export function message(entry, index, session, {metadata, calls} = {}) {
     text: text || (interrupted ? 'Ответ прерван.' : 'Изображение'),
     ...(images.length && {images}),
     ...(meta?.turn_id && {turn_id: meta.turn_id}),
-    // Relay treats a user message with rid as an acceptance. Native queue acceptance
-    // is emitted only after disk readback, not when viewing the first in-memory turn.
-    ...(remote && !m.details?.coordinator_receipt && {rid: m.details?.rid}),
+    // A coordinator receipt must survive disk readback before the relay sees a RID.
+    ...(rid && !coordinated && {rid}),
     ...(m.model && {model: m.model, effort: meta?.effort ?? m.thinkingLevel}),
   };
-  if (remote && typeof entry.id === 'string' && entry.id && /^[a-f0-9]{64}$/.test(m.details?.coordinator_receipt)) {
-    const client = m.details.voice_client ?? m.details.rid;
-    if (uuid.test(client)) witnesses.set(row, {client, verifier: payloadDigest(m.details.coordinator_receipt)});
+  if (rid && coordinated && typeof entry.id === 'string' && entry.id &&
+      typeof m.details.coordinator_receipt === 'string' && /^[a-f0-9]{64}$/.test(m.details.coordinator_receipt)) {
+    witnesses.set(row, {client: rid, verifier: payloadDigest(m.details.coordinator_receipt)});
   }
   return row;
 }
