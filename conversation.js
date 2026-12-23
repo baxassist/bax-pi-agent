@@ -6,6 +6,15 @@ import {join} from 'node:path';
 
 export const task = 'bax.pi.task';
 
+// The intent and its receipts use the job UUID. Only the recording UUID
+// links a voice preview to its native user message, including after reload.
+function echoId(details) {
+  if (typeof details?.rid !== 'string' || !uuid.test(details.rid)) return;
+  if (!Object.hasOwn(details, 'voice_client')) return details.rid;
+  const client = details.voice_client;
+  if (typeof client === 'string' && uuid.test(client)) return client;
+}
+
 // A damaged intent cannot prove that replacing the native session is safe.
 export function hasUnresolvedIntent(entries) {
   const pending = new Set();
@@ -158,6 +167,7 @@ export function message(entry, index, session, {metadata, calls} = {}) {
   const interrupted = m.role === 'assistant' && m.stopReason === 'aborted';
   if (!text && !images.length && !interrupted) return null;
   const kind = remote ? 'user' : m.role;
+  const rid = remote && echoId(m.details);
   return {
     id: index + 1,
     message_id: meta?.message_id ?? `pi:${session}:${entryID}`,
@@ -166,7 +176,7 @@ export function message(entry, index, session, {metadata, calls} = {}) {
     text: text || (interrupted ? 'Ответ прерван.' : 'Изображение'),
     ...(images.length && {images}),
     ...(meta?.turn_id && {turn_id: meta.turn_id}),
-    ...(remote && {rid: m.details?.rid}),
+    ...(rid && {rid}),
     ...(m.model && {model: m.model, effort: meta?.effort ?? m.thinkingLevel}),
   };
 }

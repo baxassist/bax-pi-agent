@@ -53,6 +53,18 @@ test('credentials only go to TLS or loopback, and never into the URL', () => {
     assert.throws(() => parseRegistration(`${key} ${url}`));
   assert.equal(parseRegistration(`${key} wss://relay.test/ws/agent`).url, 'wss://relay.test/ws/agent');
 });
+test('history links a voice message to its recording, never to the job receipt', () => {
+  const rid = randomUUID(), client = randomUUID(), session = randomUUID();
+  const row = details => page([{id:randomUUID(), type:'custom_message', customType:'bax.pi.task',
+    details, content:'same'}], 0, 10, session)[0];
+  assert.equal(row({rid}).rid, rid);
+  assert.equal(row({rid, voice_client:client}).rid, client);
+  for (const bad of [null, 1, '', 'not-a-uuid', [client]]) {
+    assert.equal(Object.hasOwn(row({rid, voice_client:bad}), 'rid'), false);
+    assert.equal(Object.hasOwn(row({rid:bad, voice_client:client}), 'rid'), false);
+  }
+});
+
 test('history pagination omits system prompts, reasoning and tool results', () => {
   const entries = ['system', 'user', 'toolResult', 'assistant', 'user'].map((role, i) => ({
     type: 'message',
@@ -587,6 +599,14 @@ test(
     const accepted = await wait((f) => f.type === 'voice.accepted' && f.rid === voice);
     assert.ok(accepted.turn_id);
     await wait((f) => f.type === 'done' && f.turn_id === accepted.turn_id);
+    const liveVoice = received.filter(f => f.type === 'message' && f.kind === 'user' && f.rid === client);
+    assert.equal(liveVoice.length, 1);
+    const readVoice = randomUUID();
+    send('subscribe', {session, rid:readVoice, view_protocol:1});
+    await wait(f => f.type === 'history.done' && f.history_rid === readVoice);
+    const historyVoice = received.filter(f => f.history_rid === readVoice && f.type === 'message' && f.rid === client);
+    assert.deepEqual(historyVoice.map(f => f.message_id), [liveVoice[0].message_id]);
+    assert.ok(!received.some(f => f.type === 'message' && f.rid === voice));
     send('voice.status', {session, rid: 'lookup', client_id: client, turn_id: 'untrusted'});
     const status = await wait((f) => f.type === 'voice.status' && f.rid === 'lookup');
     assert.equal(status.status, 'completed');
@@ -713,7 +733,8 @@ test(
     const separate = await here((f) => f.type === 'voice.accepted' && f.rid === queued);
     assert.notEqual(separate.turn_id, bound.turn_id);
     await here((f) => f.type === 'done' && f.turn_id === separate.turn_id);
-    await here((f) => f.type === 'message' && f.rid === queued);
+    await here((f) => f.type === 'message' && f.rid === queuedClient);
+    await here((f) => f.type === 'message' && f.rid === voiceClient);
     assert.equal(requests.length, before + 2);
     const resumed = JSON.stringify(requests[before].messages);
     assert.ok(resumed.includes('Поправка с фото'), 'same-turn text');
@@ -727,7 +748,8 @@ test(
     const replayId = randomUUID();
     send('history', {session, rid: replayId});
     await wait((f) => f.type === 'history.done' && f.history_rid === replayId);
-    for (const id of [correction, spoken, queued])
+    assert.ok(!received.slice(begin).some(f => f.type === 'message' && [spoken, queued].includes(f.rid)));
+    for (const id of [correction, voiceClient, queuedClient])
       assert.equal(received.filter((f) => f.history_rid === replayId && f.rid === id).length, 1);
     const after = fresh(received.length),
       dropped = randomUUID(),

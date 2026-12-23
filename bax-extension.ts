@@ -10,7 +10,7 @@ import { Type as Type2 } from "typebox";
 // package.json
 var package_default = {
   name: "bax-pi-agent",
-  version: "0.1.27",
+  version: "0.1.29",
   description: "Connect an open pi conversation to Бакс",
   type: "module",
   license: "Apache-2.0",
@@ -414,6 +414,12 @@ async function outputPictures(cwd, parts) {
 import { mkdir as mkdir2, mkdtemp, writeFile as writeFile2 } from "node:fs/promises";
 import { join as join2 } from "node:path";
 var task = "bax.pi.task";
+function echoId(details) {
+  if (typeof details?.rid !== "string" || !uuid.test(details.rid)) return;
+  if (!Object.hasOwn(details, "voice_client")) return details.rid;
+  const client = details.voice_client;
+  if (typeof client === "string" && uuid.test(client)) return client;
+}
 function hasUnresolvedIntent(entries) {
   const pending = /* @__PURE__ */ new Set();
   for (const entry2 of entries) {
@@ -556,6 +562,7 @@ function message(entry2, index, session, { metadata, calls } = {}) {
   const interrupted = m.role === "assistant" && m.stopReason === "aborted";
   if (!text && !images.length && !interrupted) return null;
   const kind = remote ? "user" : m.role;
+  const rid = remote && echoId(m.details);
   return {
     id: index + 1,
     message_id: meta?.message_id ?? `pi:${session}:${entryID}`,
@@ -564,7 +571,7 @@ function message(entry2, index, session, { metadata, calls } = {}) {
     text: text || (interrupted ? "Ответ прерван." : "Изображение"),
     ...images.length && { images },
     ...meta?.turn_id && { turn_id: meta.turn_id },
-    ...remote && { rid: m.details?.rid },
+    ...rid && { rid },
     ...m.model && { model: m.model, effort: meta?.effort ?? m.thinkingLevel }
   };
 }
