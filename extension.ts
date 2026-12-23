@@ -226,7 +226,7 @@ export default function (pi: ExtensionAPI) {
     } catch { return; }
     send('stats', fields);
   }
-  const answerIntents = new Map<string, string>();
+  const answerIntents = new Map<string, {rid: string; option: string}>();
   function restore() {
     questions.clear();
     answerIntents.clear();
@@ -302,7 +302,8 @@ export default function (pi: ExtensionAPI) {
     if (q) {
       delete q.run;
       delete q.address;
-      if (answerIntents.has(q.question_id)) q.answer_queued = true;
+      const answer = answerIntents.get(q.question_id);
+      if (answer && pending.has(answer.rid)) q.answer_queued = true;
     }
     return view.snapshot(
       {
@@ -540,10 +541,41 @@ export default function (pi: ExtensionAPI) {
       wakeLater();
     }, 250).unref();
   }
-  function drainLater() {
-    if (!ctx.isIdle() || runId || settling || changingModel || compacting || ctx.hasPendingMessages()) return;
+  function answerCurrent(m: Mail) {
+    return !!m.answer && questions.get(m.answer)?.run === m.run && answerIntents.get(m.answer)?.rid === m.rid;
+  }
+  function discardWaitingAnswers() {
+    for (const m of later.values()) {
+      if (!m.answer) continue;
+      later.delete(m.rid);
+      discard(m, 'Задача прервана. Ответ на вопрос не передан.');
+    }
+  }
+  const canDrain = () => ctx.isIdle() && !runId && !settling && !changingModel && !compacting && !ctx.hasPendingMessages();
+  let checkingChoice = false;
+  async function drainLater() {
+    if (checkingChoice || !canDrain()) return;
     for (const next of later.values()) {
+      // A project may change credentials or move its branch while waiting.
+      // Keep the item visible to invalidation until the async route check ends.
+      if (next.choiceGuard) {
+        const window = project;
+        checkingChoice = true;
+        const route = await window?.address().catch(() => null);
+        checkingChoice = false;
+        if (later.get(next.rid) !== next || !canDrain()) return;
+        if (!route || window !== project || route.session !== session ||
+            route.branch !== next.choiceGuard.coordinator_branch || route.executor !== next.choiceGuard.coordinator_executor) {
+          later.delete(next.rid);
+          discard(next, 'Окно или исполнитель изменились. Ответ не передан.');
+          continue;
+        }
+      }
       later.delete(next.rid);
+      if (next.answer && !answerCurrent(next)) {
+        discard(next, 'Вопрос изменился. Ответ не передан.');
+        continue;
+      }
       if (next.model !== modelID(ctx.model)) {
         discard(next, 'Модель изменилась. Сообщение не отправлено.');
         continue;
@@ -554,7 +586,8 @@ export default function (pi: ExtensionAPI) {
       } catch {
         pending.delete(next.rid);
         intents.delete(next.rid);
-        send('error', {operation: 'run', rid: next.rid, code: 'delivery_uncertain', delivery: 'unknown',
+        send('error', {operation: next.answer ? 'answer' : 'run', question_id: next.answer,
+          rid: next.rid, code: 'delivery_uncertain', delivery: 'unknown',
           message: 'Не удалось проверить доставку в pi. Повтор не запущен.'});
       }
     }
@@ -563,8 +596,9 @@ export default function (pi: ExtensionAPI) {
     reconcile();
     for (const m of corrections.values()) {
       // A regular message may arrive after the final turn_end hook. Only move
-      // mail never handed to pi. Answers and aborted turns cannot be retargeted.
-      if (completed && !m.answer && !m.proposed) later.set(m.rid, m);
+      // mail never handed to pi. A late choice keeps its original question
+      // and cannot leave the queue until agent_settled confirms success.
+      if (completed && !m.proposed && (!m.answer || answerCurrent(m))) later.set(m.rid, m);
       else discard(m);
     }
     corrections.clear();
@@ -1024,15 +1058,19 @@ export default function (pi: ExtensionAPI) {
             coordinator_executor: route.executor,
           };
         }
-        if (answerIntents.has(q.question_id)) {
+        const waitingAnswer = answerIntents.get(q.question_id);
+        if (waitingAnswer) {
+          if (!pending.has(waitingAnswer.rid))
+            return respond('error', {operation: 'answer', rid: f.rid, question_id: q.question_id,
+              code: 'delivery_uncertain', delivery: 'unknown', message: 'Доставка не подтверждена. Проверьте историю pi.'});
+          if (waitingAnswer.option !== f.option)
+            return reject('Для этого вопроса уже ожидает передачи другой ответ.', 'answer_conflict');
           if (viewEnabled || project?.verified) respond('session.view', {view: snapshot(true)});
           return;
         }
         if (pending.has(f.rid)) return reject('Этот ID уже занят другой отправкой.');
         if (pending.size >= 32) return reject('Очередь pi заполнена.');
-        if (runId && q.run !== runId)
-          return reject('Вопрос относится к другому ходу. Дождитесь окончания текущей задачи.');
-        if (!runId && !ctx.isIdle()) return reject('Ход меняется. Ответ не отправлен.');
+        if (typeof q.run !== 'string' || !uuid.test(q.run)) return reject('Не подтверждён исходный ход вопроса.');
         let content = `${q.text}\nОтвет: ${f.option}`;
         if (q.group_id) {
           const part = {group: q.group_id, id: q.question_id, index: q.index, content};
@@ -1057,23 +1095,22 @@ export default function (pi: ExtensionAPI) {
             .map((p) => p.content)
             .join('\n\n');
         }
-        answerIntents.set(q.question_id, f.rid);
-        if (runId) {
-          pending.add(f.rid);
-          corrections.set(f.rid, {
-            rid: f.rid,
-            content,
-            answer: q.question_id,
-            choiceGuard,
-            run: runId,
-            model: modelID(ctx.model),
-            size: Buffer.byteLength(content),
-          });
-          pushView(); // queued until pi actually admits the correction at the turn boundary
-        } else if (ctx.isIdle()) queue(f.rid, content, {answer: q.question_id, ...choiceGuard});
-        else {
-          answerIntents.delete(q.question_id);
-          return reject('Ход меняется. Ответ не отправлен.');
+        const mail: Mail = {
+          rid: f.rid, content, answer: q.question_id, run: q.run, choiceGuard,
+          model: modelID(ctx.model), size: Buffer.byteLength(content),
+        };
+        if (!mail.model) return reject('Не подтверждена модель для ответа.');
+        if (!canHold(mail.size)) return reject('Очередь pi заполнена.');
+        answerIntents.set(q.question_id, {rid: f.rid, option: f.option});
+        pending.add(f.rid);
+        // Only the asking turn may receive a correction. For a still open
+        // earlier question, start a separate continuation after a clean idle.
+        const sameTurn = runId === mail.run;
+        (sameTurn ? corrections : later).set(mail.rid, mail);
+        pushView();
+        if (!sameTurn) {
+          drainLater();
+          wakeLater();
         }
         return;
       }
@@ -1961,7 +1998,9 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on('agent_end', () => {
     settling = true;
-    closeRun(!failed && !cancel && !ctx.signal?.aborted);
+    const completed = !failed && !cancel && !ctx.signal?.aborted;
+    closeRun(completed);
+    if (!completed) discardWaitingAnswers();
   });
   pi.on('agent_settled', async (e) => {
     live();
@@ -1980,6 +2019,7 @@ export default function (pi: ExtensionAPI) {
     const completedTurn = status === 'completed' && !cancel && !ctx.signal?.aborted ? lastRun : undefined;
     if (project) await project.recover().catch(() => 0);
     proposedVoice = undefined;
+    if (!completedTurn) discardWaitingAnswers();
     if (!voice.finish(status))
       send('done', {status, turn_id: lastRun, ...(cancel && {turn_id: cancel.run, rid: cancel.rid})});
     cancel = undefined;
@@ -2078,7 +2118,7 @@ export default function (pi: ExtensionAPI) {
     description: 'Закрыть только конкретный уже отвеченный или ненужный вопрос, не разрешение.',
     parameters: Type.Object({question_id: Type.String()}),
     async execute(_, p) {
-      return result({resolved: resolve(p.question_id)});
+      return result({resolved: !answerIntents.has(p.question_id) && resolve(p.question_id)});
     },
   });
   pi.registerTool({
