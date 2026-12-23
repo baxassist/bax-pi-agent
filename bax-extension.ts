@@ -10,7 +10,7 @@ import { Type as Type2 } from "typebox";
 // package.json
 var package_default = {
   name: "bax-pi-agent",
-  version: "0.1.25",
+  version: "0.1.27",
   description: "Connect an open pi conversation to Бакс",
   type: "module",
   license: "Apache-2.0",
@@ -1229,7 +1229,8 @@ function extension_default(pi) {
     const q = raw ? { ...raw } : null;
     if (q) {
       delete q.run;
-      if (answerIntents.has(q.question_id)) q.answer_queued = true;
+      const answer = answerIntents.get(q.question_id);
+      if (answer && pending.has(answer.rid)) q.answer_queued = true;
     }
     return view.snapshot(
       {
@@ -1437,10 +1438,24 @@ function extension_default(pi) {
       wakeLater();
     }, 250).unref();
   }
+  function answerCurrent(m) {
+    return !!m.answer && questions.get(m.answer)?.run === m.run && answerIntents.get(m.answer)?.rid === m.rid;
+  }
+  function discardWaitingAnswers() {
+    for (const m of later.values()) {
+      if (!m.answer) continue;
+      later.delete(m.rid);
+      discard(m, "Задача прервана. Ответ на вопрос не передан.");
+    }
+  }
   function drainLater() {
     if (!ctx.isIdle() || runId || settling || changingModel || compacting || ctx.hasPendingMessages()) return;
     for (const next of later.values()) {
       later.delete(next.rid);
+      if (next.answer && !answerCurrent(next)) {
+        discard(next, "Вопрос изменился. Ответ не передан.");
+        continue;
+      }
       if (next.model !== modelID(ctx.model)) {
         discard(next, "Модель изменилась. Сообщение не отправлено.");
         continue;
@@ -1452,7 +1467,8 @@ function extension_default(pi) {
         pending.delete(next.rid);
         intents.delete(next.rid);
         send("error", {
-          operation: "run",
+          operation: next.answer ? "answer" : "run",
+          question_id: next.answer,
           rid: next.rid,
           code: "delivery_uncertain",
           delivery: "unknown",
@@ -1464,7 +1480,7 @@ function extension_default(pi) {
   function closeRun(completed = false) {
     reconcile();
     for (const m of corrections.values()) {
-      if (completed && !m.answer && !m.proposed) later.set(m.rid, m);
+      if (completed && !m.proposed && (!m.answer || answerCurrent(m))) later.set(m.rid, m);
       else discard(m);
     }
     corrections.clear();
@@ -1858,15 +1874,25 @@ function extension_default(pi) {
         }
         if (!q || f.verdict !== "choice" || typeof f.option !== "string" || !f.option.trim() || f.option.length > 8e3 || typeof f.rid !== "string" || !uuid.test(f.rid))
           return reject("Нет такого открытого вопроса или ответа.");
-        if (answerIntents.has(q.question_id)) {
+        const waitingAnswer = answerIntents.get(q.question_id);
+        if (waitingAnswer) {
+          if (!pending.has(waitingAnswer.rid))
+            return respond("error", {
+              operation: "answer",
+              rid: f.rid,
+              question_id: q.question_id,
+              code: "delivery_uncertain",
+              delivery: "unknown",
+              message: "Доставка не подтверждена. Проверьте историю pi."
+            });
+          if (waitingAnswer.option !== f.option)
+            return reject("Для этого вопроса уже ожидает передачи другой ответ.", "answer_conflict");
           if (viewEnabled) respond("session.view", { view: snapshot(true) });
           return;
         }
         if (pending.has(f.rid)) return reject("Этот ID уже занят другой отправкой.");
         if (pending.size >= 32) return reject("Очередь pi заполнена.");
-        if (runId && q.run !== runId)
-          return reject("Вопрос относится к другому ходу. Дождитесь окончания текущей задачи.");
-        if (!runId && !ctx.isIdle()) return reject("Ход меняется. Ответ не отправлен.");
+        if (typeof q.run !== "string" || !uuid.test(q.run)) return reject("Не подтверждён исходный ход вопроса.");
         let content = `${q.text}
 Ответ: ${f.option}`;
         if (q.group_id) {
@@ -1883,22 +1909,24 @@ function extension_default(pi) {
           );
           content = [...previous, part].sort((a, b) => a.index - b.index).map((p) => p.content).join("\n\n");
         }
-        answerIntents.set(q.question_id, f.rid);
-        if (runId) {
-          pending.add(f.rid);
-          corrections.set(f.rid, {
-            rid: f.rid,
-            content,
-            answer: q.question_id,
-            run: runId,
-            model: modelID(ctx.model),
-            size: Buffer.byteLength(content)
-          });
-          pushView();
-        } else if (ctx.isIdle()) queue(f.rid, content, { answer: q.question_id });
-        else {
-          answerIntents.delete(q.question_id);
-          return reject("Ход меняется. Ответ не отправлен.");
+        const mail = {
+          rid: f.rid,
+          content,
+          answer: q.question_id,
+          run: q.run,
+          model: modelID(ctx.model),
+          size: Buffer.byteLength(content)
+        };
+        if (!mail.model) return reject("Не подтверждена модель для ответа.");
+        if (!canHold(mail.size)) return reject("Очередь pi заполнена.");
+        answerIntents.set(q.question_id, { rid: f.rid, option: f.option });
+        pending.add(f.rid);
+        const sameTurn = runId === mail.run;
+        (sameTurn ? corrections : later).set(mail.rid, mail);
+        pushView();
+        if (!sameTurn) {
+          drainLater();
+          wakeLater();
         }
         return;
       }
@@ -2289,7 +2317,9 @@ function extension_default(pi) {
   });
   pi.on("agent_end", () => {
     settling = true;
-    closeRun(!failed && !cancel && !ctx.signal?.aborted);
+    const completed = !failed && !cancel && !ctx.signal?.aborted;
+    closeRun(completed);
+    if (!completed) discardWaitingAnswers();
   });
   pi.on("agent_settled", async (e) => {
     live();
@@ -2305,6 +2335,7 @@ function extension_default(pi) {
         turn_id: lastRun,
         message: "pi не получил ответ модели. Проверьте сессию на компьютере."
       });
+    if (status !== "completed" || cancel || ctx.signal?.aborted) discardWaitingAnswers();
     if (!voice.finish(status))
       send("done", { status, turn_id: lastRun, ...cancel && { turn_id: cancel.run, rid: cancel.rid } });
     cancel = void 0;
@@ -2384,7 +2415,7 @@ function extension_default(pi) {
     description: "Закрыть только конкретный уже отвеченный или ненужный вопрос, не разрешение.",
     parameters: Type2.Object({ question_id: Type2.String() }),
     async execute(_, p) {
-      return result({ resolved: resolve2(p.question_id) });
+      return result({ resolved: !answerIntents.has(p.question_id) && resolve2(p.question_id) });
     }
   });
   pi.registerTool({

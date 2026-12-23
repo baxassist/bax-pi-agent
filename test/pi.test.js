@@ -854,6 +854,68 @@ test(
     );
     assert.equal(cleared.view.epoch, beforeAnswer.epoch);
     assert.ok(!cleared.view.actions.includes('answer'));
+    // A mobile choice for an earlier, still open question is not a correction
+    // to the unrelated work in progress. Hold that provider call until reload.
+    const asking = fresh(received.length);
+    nextTool = {name:'bax_ask', arguments:JSON.stringify({text:'Как выпустить?', options:['Только тесты', 'Выпуск']})};
+    send('run', {session, rid:randomUUID(), text:'Оставь вопрос открытым'});
+    const openQuestion = await asking(f => f.type === 'question' && f.kind === 'choice');
+    await fresh(received.indexOf(openQuestion))(f => f.type === 'done');
+    const choice = {session, rid:randomUUID(), question_id:openQuestion.question_id, remember:false,
+      verdict:'choice', option:'Только тесты'};
+    for (const outcome of ['interrupted', 'failed', 'completed']) {
+      const start = received.length, during = fresh(start), before = requests.length;
+      holdSummary = Promise.withResolvers();
+      try {
+        send('run', {session, rid:randomUUID(), text:'Занят другой задачей'});
+        const working = await during(f => f.type === 'session.view' && f.view.state === 'busy' && f.view.turn_id);
+        for (let n=0; n<200 && requests.length===before; n++) await delay(10);
+        assert.equal(requests.length, before+1);
+        const pending = f => f.type === 'session.view' && f.view.question?.question_id === choice.question_id &&
+          f.view.question.answer_queued === true;
+        send('answer', choice);
+        const first = await during(f => pending(f) || (f.type==='error' && f.rid===choice.rid));
+        assert.equal(first.type, 'session.view', first.message);
+        const retry = fresh(received.length);
+        send('answer', choice);
+        await retry(pending);
+        const conflict = randomUUID();
+        send('answer', {...choice, rid:conflict, option:'Выпуск'});
+        await retry(f => f.type === 'error' && f.rid === conflict && f.operation === 'answer' && f.delivery === 'rejected');
+        const sub = randomUUID();
+        send('subscribe', {session, rid:sub});
+        const page = await during(f => f.type === 'history.done' && f.history_rid === sub);
+        assert.equal(page.view.question.question_id, choice.question_id);
+        assert.equal(page.view.question.answer_queued, true);
+        assert.ok(!received.slice(start).some(f => f.type==='question.resolved' && f.question_id===choice.question_id));
+        assert.equal(requests.length, before+1);
+        if (outcome === 'interrupted') {
+          const rid = randomUUID();
+          send('cancel', {session, rid, scope:'turn', expected_turn:working.view.turn_id});
+          await during(f => f.type === 'cancel.result' && f.rid === rid && f.outcome === 'requested');
+        }
+        refuseNext = outcome === 'failed';
+      } finally { holdSummary.resolve(); holdSummary = undefined; }
+      const done = await during(f => f.type === 'done');
+      assert.equal(done.status, outcome);
+      if (outcome !== 'completed') {
+        await during(f => f.type === 'error' && f.rid === choice.rid && f.question_id === choice.question_id && f.delivery==='rejected');
+        assert.equal(requests.length, before+1);
+        assert.ok(!received.slice(start).some(f => f.type==='question.resolved' && f.question_id===choice.question_id));
+        continue;
+      }
+      const ack = await during(f => f.type==='question.resolved' && f.question_id===choice.question_id);
+      assert.equal(ack.delivery, 'accepted');
+      assert.ok(received.indexOf(ack) > received.indexOf(done));
+      await during(f => f.type==='done' && f.turn_id !== done.turn_id);
+      assert.equal(requests.length, before+2);
+      const echoes = received.slice(start).filter(f => f.type==='message' && f.rid===choice.rid && !f.history_rid);
+      assert.deepEqual(echoes.map(f => f.text), ['Как выпустить?\nОтвет: Только тесты']);
+      const missed = fresh(received.length);
+      send('answer', choice);
+      await missed(f => f.type==='question.resolved' && f.question_id===choice.question_id && f.delivery==='accepted');
+      assert.equal(requests.length, before+2);
+    }
     for (const key of ['refused', 'lost']) {
       const publications = fresh(received.length);
       nextTool = {
