@@ -261,7 +261,11 @@ test(
     assert.equal(frames.filter(f=>f.type==='auth').length,3);
     assert.equal(frames.filter(f=>f.type==='session.changed'&&f.rid===createRid).length,1);
     assert.equal(requests.length,0,'creating a session does not call the selected model');
-    const emptyRid=randomUUID(); peer.send(JSON.stringify({v:1,type:'history',session:changed.session,rid:emptyRid}));
+    const obsolete = randomUUID();
+    peer.send(JSON.stringify({v:1,type:'history',session:changed.session,rid:obsolete}));
+    await wait(f => f.type === 'error' && f.rid === obsolete && f.operation === 'history');
+    assert.ok(!frames.some(f => f.history_rid === obsolete && f.type === 'history.done'));
+    const emptyRid=randomUUID(); peer.send(JSON.stringify({v:1,type:'history',history_format:'fast.v1',session:changed.session,rid:emptyRid}));
     await wait(f=>f.type==='history.done'&&f.history_rid===emptyRid);
     assert.equal(frames.filter(f=>f.type==='message'&&f.history_rid===emptyRid).length,0);
     const listAgain=randomUUID(); peer.send(JSON.stringify({v:1,type:'sessions.list',archived:false,session:changed.session,rid:listAgain}));
@@ -319,7 +323,7 @@ test(
       assert.equal(invalid.session,target.session);
       assert.notEqual(invalid.code,'session_command_failed','reject incomplete command before SDK');
     }
-    const historyRid=randomUUID(); peer.send(JSON.stringify({v:1,type:'history',session:oldSession,rid:historyRid}));
+    const historyRid=randomUUID(); peer.send(JSON.stringify({v:1,type:'history',history_format:'fast.v1',session:oldSession,rid:historyRid}));
     await wait(f=>f.type==='history.done'&&f.history_rid===historyRid);
     assert.ok(frames.some(f=>f.type==='message'&&f.history_rid===historyRid&&f.text==='Исходная история остаётся на месте'));
     const reopened = await command('session.select',{...target,archived:true},'session.changed');
@@ -431,7 +435,8 @@ test(
         },
       })
     );
-    const send = (type, fields = {}) => peer.send(JSON.stringify({v: 1, type, ...fields}));
+    const send = (type, fields = {}) => peer.send(JSON.stringify({v: 1, type,
+      ...(['subscribe','history'].includes(type) && {history_format:'fast.v1'}), ...fields}));
     server.on('connection', (ws) => {
       peer = ws;
       ws.on('message', (raw) => {
@@ -1110,17 +1115,14 @@ test(
     assert.equal(received.filter((f) => f.history_rid === check && f.rid === rid).length, 1);
     assert.equal(requests.length, count);
     const reopenedImage = received.find((f) => f.history_rid === check && f.message_id === output.message_id);
-    assert.deepEqual(reopenedImage.images, output.images);
+    assert.ok(reopenedImage.media_id);
     assert.equal(reopenedImage.created_at, output.created_at);
-    assert.deepEqual(
-      received.find((f) => f.history_rid === check && f.rid === correction).images,
-      input.images
-    );
+    assert.ok(received.find(f => f.history_rid === check && f.rid === correction).media_id);
+    const flattened = received.filter(f => f.history_rid === check).flatMap(f =>
+      f.type === 'history.tools' ? f.items : f.type === 'message' ? [f] : []);
     for (const event of events)
       assert.equal(
-        received.filter(
-          (f) => f.history_rid === check && f.message_id === event.message_id && f.text === event.text
-        ).length,
+        flattened.filter(f => f.message_id === event.message_id && f.text === event.text).length,
         1
       );
     for (const type of ['subscribe', 'history']) {
@@ -1143,7 +1145,7 @@ test(
       }
       assert.deepEqual(received.filter(f => f.history_rid === read).flatMap(f =>
         f.type === 'history.tools' ? f.items.map(r=>r.message_id) : f.type === 'message' ? [f.message_id] : []),
-        received.filter(f => f.history_rid === check && f.type === 'message').map(f=>f.message_id));
+        flattened.map(f=>f.message_id));
     }
     // The restarted SDK, not a mock controller: reads are scoped, non-generative,
     // and a manual compaction must leave a new native journal entry.

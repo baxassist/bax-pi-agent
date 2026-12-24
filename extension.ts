@@ -571,9 +571,8 @@ export default function (pi: ExtensionAPI) {
     if (f.type === 'subscribe' || f.type === 'history') {
       const socket = link?.ws, epoch = branchEpoch, selected = session;
       if (!socket) return;
-      const fast = f.history_format === 'fast.v1';
-      if ('history_format' in f && (!fast || typeof f.rid !== 'string' || !uuid.test(f.rid)))
-        return reject('Нужны поддерживаемый формат истории и UUID чтения.');
+      if (typeof f.rid !== 'string' || !f.rid.trim() || f.history_format !== 'fast.v1')
+        return reject('Для загрузки истории обновите Бакс и повторите чтение.');
       const active = reads.get(socket) ?? 0;
       if (active >= 4) return reject('Дождитесь загрузки предыдущих страниц.', 'busy');
       reads.set(socket, active + 1);
@@ -588,7 +587,7 @@ export default function (pi: ExtensionAPI) {
         const rows = page(entries, subscribe ? 0 : f.before, limit, session);
         // Live messages may arrive while awaiting socket space. Never rewind the cursor afterwards.
         if (subscribe) cursor = entries.length;
-        await sendHistory({socket, rows, fast, rid: f.rid, reply: respond,
+        await sendHistory({socket, rows, rid: f.rid, reply: respond,
           current: () => link?.ws === socket && branchEpoch === epoch && session === selected,
           finish() {
             if (subscribe) {

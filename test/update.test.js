@@ -288,7 +288,7 @@ for (const projectLocal of [false, true])
       assert.equal(inputs, 1);
       assert.equal(calls, projectLocal ? 3 : 2);
       const history = randomUUID();
-      peer.send(JSON.stringify({v: 1, type: 'subscribe', session, rid: history}));
+      peer.send(JSON.stringify({v: 1, type: 'subscribe', history_format: 'fast.v1', session, rid: history}));
       await wait(
         () => frames.some((f) => f.type === 'history.done' && f.history_rid === history),
         'restored history'

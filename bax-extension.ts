@@ -10,7 +10,7 @@ import { Type as Type2 } from "typebox";
 // package.json
 var package_default = {
   name: "bax-pi-agent",
-  version: "0.1.32",
+  version: "0.1.33",
   description: "Connect an open pi conversation to Бакс",
   type: "module",
   license: "Apache-2.0",
@@ -161,14 +161,14 @@ var Relay = class {
 // history.js
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-function* frames(rows, fast, media) {
+function* frames(rows, media) {
   for (let i = 0; i < rows.length; ) {
     const row = rows[i++];
-    if (fast && row.kind === "tool") {
+    if (row.kind === "tool") {
       const items = [row];
       while (items.length < 64 && rows[i]?.kind === "tool") items.push(rows[i++]);
       yield ["history.tools", { items }];
-    } else if (fast && row.images?.some((image) => typeof image.data === "string")) {
+    } else if (row.images?.some((image) => typeof image.data === "string")) {
       const { images, message_id, kind } = row;
       const media_id = randomUUID();
       media.push({ message_id, kind, media_id, images });
@@ -176,10 +176,10 @@ function* frames(rows, fast, media) {
     } else yield ["message", row];
   }
 }
-async function sendHistory({ socket, current, rows, fast, rid, reply, finish }) {
+async function sendHistory({ socket, current, rows, rid, reply, finish }) {
   const media = [];
   function* writes() {
-    for (const [type, fields] of frames(rows, fast, media))
+    for (const [type, fields] of frames(rows, media))
       yield () => reply(type, { ...fields, history_rid: rid });
     yield finish;
     for (const fields of media) yield () => reply("history.images", fields);
@@ -1587,9 +1587,8 @@ function extension_default(pi) {
     if (f.type === "subscribe" || f.type === "history") {
       const socket = link?.ws, epoch = branchEpoch, selected = session;
       if (!socket) return;
-      const fast = f.history_format === "fast.v1";
-      if ("history_format" in f && (!fast || typeof f.rid !== "string" || !uuid.test(f.rid)))
-        return reject("Нужны поддерживаемый формат истории и UUID чтения.");
+      if (typeof f.rid !== "string" || !f.rid.trim() || f.history_format !== "fast.v1")
+        return reject("Для загрузки истории обновите Бакс и повторите чтение.");
       const active = reads.get(socket) ?? 0;
       if (active >= 4) return reject("Дождитесь загрузки предыдущих страниц.", "busy");
       reads.set(socket, active + 1);
@@ -1606,7 +1605,6 @@ function extension_default(pi) {
         await sendHistory({
           socket,
           rows,
-          fast,
           rid: f.rid,
           reply: respond,
           current: () => link?.ws === socket && branchEpoch === epoch && session === selected,
