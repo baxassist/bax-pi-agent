@@ -96,6 +96,51 @@ test('a rejected or stale socket cannot accept tasks; fatal credential errors do
   link.stop();
   assert.deepEqual(frames, []);
 });
+test('busy retry is bounded, cancellable and only for an authenticated selection handoff', t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const peers = [], states = [];
+  class Socket {
+    readyState = 1;
+    bufferedAmount = 0;
+    constructor() { peers.push(this); }
+    send() {}
+    close() { this.readyState = 3; this.onclose(); }
+    receive(fields) { this.onmessage({data: JSON.stringify({v: 1, ...fields})}); }
+  }
+  let pending = true;
+  const link = new Relay({url: 'ws://localhost/agent', secret: 'test', key_id: 'key', agent: 'a'}, {}, {
+    pendingSelection: () => pending, status: state => states.push(state),
+    ready: () => assert.fail('rejected socket became ready'), frame: () => assert.fail('stale command'),
+  }, Socket);
+  t.after(() => link.stop());
+  const reject = (fields = {}, challenge = true) => {
+    const peer = peers.at(-1);
+    if (challenge) peer.receive({type: 'challenge', nonce: 'fixture', ts: 1});
+    peer.receive({type: 'error', source: 'relay', scope: 'connection', code: 'agent_busy', ...fields});
+    peer.receive({type: 'ready', agent: 'a'});
+  };
+  link.start();
+  for (const delay of [1000, 2000, 4000]) {
+    const count = peers.length;
+    reject();
+    assert.equal(states.at(-1), 'connecting');
+    t.mock.timers.tick(delay);
+    assert.equal(peers.length, count + 1);
+  }
+  reject(); t.mock.timers.tick(60000);
+  assert.equal(peers.length, 4); assert.equal(states.at(-1), 'agent_busy');
+  link.start(); reject(); link.stop(); t.mock.timers.tick(60000);
+  assert.equal(peers.length, 5);
+  for (const [selecting, challenge, fields] of [
+    [false, true, {}], [true, false, {}], [true, true, {source: null}], [true, true, {scope: 'session'}],
+    [true, true, {code: 'unauthorized'}], [true, true, {code: 'agent_taken'}],
+  ]) {
+    pending = selecting;
+    link.start(); const count = peers.length;
+    reject(fields, challenge); t.mock.timers.tick(60000);
+    assert.equal(peers.length, count); assert.equal(states.at(-1), fields.code ?? 'agent_busy');
+  }
+});
 test('restored voice status never guesses completion or replays an unknown turn', () => {
   const entries = [],
     f = {rid: randomUUID(), client_id: randomUUID()};

@@ -220,13 +220,23 @@ test(
     const sourceFile = await bindingFile(configDir, cwd, oldSession);
     const saved = await save(configDir, sourceFile, {...config, session_id: oldSession});
     await writeFile(join(configDir, 'models.json'), JSON.stringify({providers:{fixture:{api:'openai-completions',apiKey:'synthetic',baseUrl:`http://127.0.0.1:${port}/v1`,models:[{id:'fixture',name:'Fixture',reasoning:false,input:['text']} ]}}}));
-    let peer;
+    let peer, busySession, returning = false;
     server.on('connection', ws => {
       peer = ws; peers.push(ws);
+      let hello;
       ws.on('message', raw => {
         const f = JSON.parse(raw); frames.push(f);
-        if (f.type === 'hello') ws.send(JSON.stringify({v:1,type:'challenge',nonce:'fixture',ts:42}));
-        if (f.type === 'auth') ws.send(JSON.stringify({v:1,type:'ready',agent:saved.agent,user:'owner'}));
+        if (f.type === 'hello') {
+          hello = f;
+          ws.send(JSON.stringify({v:1,type:'challenge',nonce:'fixture',ts:42}));
+        }
+        if (f.type === 'auth') {
+          if ((hello.session_id !== oldSession && !busySession) || (returning && hello.session_id === oldSession)) {
+            busySession = hello.session_id;
+            returning = false;
+            ws.send(JSON.stringify({v:1,type:'error',source:'relay',scope:'connection',code:'agent_busy'}));
+          } else ws.send(JSON.stringify({v:1,type:'ready',agent:saved.agent,user:'owner'}));
+        }
       });
     });
     const child = spawn('pi',['--agent-dir',configDir,'--session',oldPath,'--offline','--mode','rpc','--no-extensions','--no-skills','-e',fileURLToPath(new URL('../',import.meta.url)),'--model','fixture/fixture'],{cwd,env:{PATH:process.env.PATH,HOME:root,TERM:'dumb'},stdio:['pipe','pipe','pipe']});
@@ -245,8 +255,11 @@ test(
     const createRid=randomUUID().toUpperCase(); peer.send(JSON.stringify({v:1,type:'session.select',session:'new',expected_session:oldSession,archived:false,rid:createRid,feed_prompt:'Начальная инструкция'}));
     const changed=await wait(f=>f.type==='session.changed'&&f.rid===createRid);
     assert.notEqual(changed.session,oldSession);
-    assert.equal(peers.length,2,'native session replacement reconnects the same pi process');
-    assert.equal(frames.filter(f=>f.type==='auth').length,2);
+    assert.equal(peers.length,3,'retry only the connection after a busy handoff');
+    assert.equal(changed.session,busySession);
+    assert.deepEqual(frames.filter(f=>f.type==='hello').map(f=>f.session_id),[oldSession,busySession,busySession]);
+    assert.equal(frames.filter(f=>f.type==='auth').length,3);
+    assert.equal(frames.filter(f=>f.type==='session.changed'&&f.rid===createRid).length,1);
     assert.equal(requests.length,0,'creating a session does not call the selected model');
     const emptyRid=randomUUID(); peer.send(JSON.stringify({v:1,type:'history',session:changed.session,rid:emptyRid}));
     await wait(f=>f.type==='history.done'&&f.history_rid===emptyRid);
@@ -254,9 +267,14 @@ test(
     const listAgain=randomUUID(); peer.send(JSON.stringify({v:1,type:'sessions.list',archived:false,session:changed.session,rid:listAgain}));
     const rows=await wait(f=>f.type==='sessions'&&f.rid===listAgain);
     assert.deepEqual(new Set(rows.items.map(item=>item.session)),new Set([oldSession,changed.session]));
+    returning = true;
     const returnRid=randomUUID(); peer.send(JSON.stringify({v:1,type:'session.select',session:oldSession,expected_session:changed.session,archived:false,rid:returnRid}));
     const returned=await wait(f=>f.type==='session.changed'&&f.rid===returnRid);
     assert.equal(returned.session,oldSession);
+    assert.equal(busySession,oldSession);
+    assert.deepEqual(frames.filter(f=>f.type==='hello').map(f=>f.session_id),
+      [oldSession,changed.session,changed.session,oldSession,oldSession]);
+    assert.equal(frames.filter(f=>f.type==='session.changed'&&f.rid===returnRid).length,1);
     const restoredStats = await wait(f => f.type === 'stats' && f.session === oldSession && frames.indexOf(f) > frames.indexOf(returned));
     assert.ok(restoredStats.context.max > 0 && restoredStats.context.used > 0);
     async function command(type, fields = {}, response = 'sessions') {

@@ -18,9 +18,11 @@ export class Relay {
   start() {
     this.stop();
     this.attempt = 0;
+    let busyRetries = 0;
     const connect = () => {
       let phase = 'hello',
         fatal = false,
+        switching = false,
         last = Date.now();
       const ws = (this.ws = new this.Socket(this.config.url));
       const send = (type, fields = {}) => {
@@ -45,7 +47,7 @@ export class Relay {
         });
       ws.onerror = () => ws.close();
       ws.onmessage = ({data}) => {
-        if (this.ws !== ws) return;
+        if (this.ws !== ws || phase === 'rejected') return;
         try {
           if (typeof data !== 'string' || Buffer.byteLength(data) > 16 * 1024 * 1024) throw Error();
           const f = JSON.parse(data);
@@ -56,8 +58,13 @@ export class Relay {
             terminal.has(f.code) &&
             (phase !== 'ready' || f.scope === 'connection')
           ) {
-            fatal = true;
-            this.handlers.status(f.code);
+            // A new native session may authenticate before the old socket is released.
+            // Retry the handshake only, never session.select or an unrelated window.
+            switching = phase === 'auth' && f.code === 'agent_busy' && f.source === 'relay' &&
+              f.scope === 'connection' && busyRetries < 3 && this.handlers.pendingSelection?.() === true;
+            phase = 'rejected';
+            fatal = !switching;
+            if (fatal) this.handlers.status(f.code);
             ws.close();
             return;
           }
@@ -109,7 +116,10 @@ export class Relay {
         clearInterval(this.watch);
         this.send = undefined;
         this.ws = undefined;
-        if (!fatal) {
+        if (switching) {
+          this.retry = setTimeout(connect, 1000 * 2 ** busyRetries++);
+          this.handlers.status('connecting');
+        } else if (!fatal) {
           this.handlers.status('offline');
           this.retry = setTimeout(connect, Math.min(60, 2 ** Math.min(this.attempt++, 6)) * 1000);
         }

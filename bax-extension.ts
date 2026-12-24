@@ -10,7 +10,7 @@ import { Type as Type2 } from "typebox";
 // package.json
 var package_default = {
   name: "bax-pi-agent",
-  version: "0.1.29",
+  version: "0.1.31",
   description: "Connect an open pi conversation to Бакс",
   type: "module",
   license: "Apache-2.0",
@@ -58,8 +58,9 @@ var Relay = class {
   start() {
     this.stop();
     this.attempt = 0;
+    let busyRetries = 0;
     const connect = () => {
-      let phase = "hello", fatal = false, last = Date.now();
+      let phase = "hello", fatal = false, switching = false, last = Date.now();
       const ws = this.ws = new this.Socket(this.config.url);
       const send = (type, fields = {}) => {
         if (this.ws !== ws || ws.readyState !== 1) return false;
@@ -82,15 +83,17 @@ var Relay = class {
       });
       ws.onerror = () => ws.close();
       ws.onmessage = ({ data }) => {
-        if (this.ws !== ws) return;
+        if (this.ws !== ws || phase === "rejected") return;
         try {
           if (typeof data !== "string" || Buffer.byteLength(data) > 16 * 1024 * 1024) throw Error();
           const f = JSON.parse(data);
           last = Date.now();
           if (f.v !== 1 || typeof f.type !== "string") throw Error();
           if (f.type === "error" && terminal.has(f.code) && (phase !== "ready" || f.scope === "connection")) {
-            fatal = true;
-            this.handlers.status(f.code);
+            switching = phase === "auth" && f.code === "agent_busy" && f.source === "relay" && f.scope === "connection" && busyRetries < 3 && this.handlers.pendingSelection?.() === true;
+            phase = "rejected";
+            fatal = !switching;
+            if (fatal) this.handlers.status(f.code);
             ws.close();
             return;
           }
@@ -134,7 +137,10 @@ var Relay = class {
         clearInterval(this.watch);
         this.send = void 0;
         this.ws = void 0;
-        if (!fatal) {
+        if (switching) {
+          this.retry = setTimeout(connect, 1e3 * 2 ** busyRetries++);
+          this.handlers.status("connecting");
+        } else if (!fatal) {
           this.handlers.status("offline");
           this.retry = setTimeout(connect, Math.min(60, 2 ** Math.min(this.attempt++, 6)) * 1e3);
         }
@@ -1097,7 +1103,7 @@ function extension_default(pi) {
   }
   function connectionText() {
     const reasons = {
-      agent_busy: "другое окно уже подключено",
+      agent_busy: "при подключении агент был занят; проверьте связь через /reload",
       agent_taken: "агент занят другим разговором",
       key_claimed: "регистрация закреплена за другой установкой",
       unauthorized: "регистрация отклонена",
@@ -1982,10 +1988,11 @@ function extension_default(pi) {
       config,
       { session_id: session, path: ctx.cwd, agent_version: package_default.version },
       {
+        pendingSelection: () => selectionReceipt?.session === session,
         status(s) {
           relayState = s;
           if (s === "ready") lastReady = (/* @__PURE__ */ new Date()).toISOString();
-          ctx.ui.setStatus("bax", `Бакс: ${s === "ready" ? "на связи" : s}`);
+          ctx.ui.setStatus("bax", `Бакс: ${s === "ready" ? "на связи" : connectionText()}`);
           if (s !== "ready") {
             void power?.set(false);
             approval?.finish(false);

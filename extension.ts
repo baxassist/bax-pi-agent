@@ -85,7 +85,7 @@ export default function (pi: ExtensionAPI) {
   }
   function connectionText() {
     const reasons: Record<string, string> = {
-      agent_busy: 'другое окно уже подключено',
+      agent_busy: 'при подключении агент был занят; проверьте связь через /reload',
       agent_taken: 'агент занят другим разговором',
       key_claimed: 'регистрация закреплена за другой установкой',
       unauthorized: 'регистрация отклонена',
@@ -1054,10 +1054,11 @@ export default function (pi: ExtensionAPI) {
       config,
       {session_id: session, path: ctx.cwd, agent_version: manifest.version},
       {
+        pendingSelection: () => selectionReceipt?.session === session,
         status(s: string) {
           relayState = s;
           if (s === 'ready') lastReady = new Date().toISOString();
-          ctx.ui.setStatus('bax', `Бакс: ${s === 'ready' ? 'на связи' : s}`);
+          ctx.ui.setStatus('bax', `Бакс: ${s === 'ready' ? 'на связи' : connectionText()}`);
           if (s !== 'ready') {
             void power?.set(false);
             approval?.finish(false);
