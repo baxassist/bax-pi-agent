@@ -10,7 +10,7 @@ import { Type as Type2 } from "typebox";
 // package.json
 var package_default = {
   name: "bax-pi-agent",
-  version: "0.1.33",
+  version: "0.1.34",
   description: "Connect an open pi conversation to Бакс",
   type: "module",
   license: "Apache-2.0",
@@ -508,14 +508,14 @@ var supports = [
   "session.status.get"
 ];
 var actions = new Map(Object.entries({
-  read: "Чтение",
-  edit: "Изменение",
-  write: "Запись",
-  grep: "Поиск",
+  read: "Прочитан файл",
+  edit: "Изменён файл",
+  write: "Записан файл",
+  grep: "Поиск по коду",
   find: "Поиск файлов",
-  ls: "Список файлов",
-  bash: "Команда",
-  bax_ask: "Вопрос",
+  ls: "Просмотр списка файлов",
+  bash: "Выполнена команда в терминале",
+  bax_ask: "Вопрос пользователю",
   bax_status: "Проверка связи",
   bax_publish: "Публикация в Поток",
   bax_resolve_question: "Закрытие вопроса",
@@ -535,13 +535,58 @@ function toolStep(id, tool, args) {
   }
   return step;
 }
+var activities = [
+  [/^(?:python3? -m (?:pytest|unittest)|pytest)$/, "Запуск тестов Python"],
+  [/^python3? -m (?:py_compile|compileall)$/, "Проверка синтаксиса Python"],
+  [/^python3?$/, "Запуск Python"],
+  [/^node --test$/, "Запуск тестов Node.js"],
+  [/^node --check$/, "Проверка синтаксиса JavaScript"],
+  [/^node$/, "Запуск Node.js"],
+  [/^(?:npm|pnpm|yarn) (?:run )?build$/, "Сборка проекта"],
+  [/^(?:(?:npm|pnpm|yarn) (?:run )?test|scripts\/unittest\.sh|swift test|cargo test|go test)$/, "Запуск тестов"],
+  [/^(?:tsc|npx tsc)$/, "Запуск компилятора TypeScript"],
+  [/^xcodebuild$/, "Запуск Xcode Build"],
+  [/^git status$/, "Проверка состояния Git"],
+  [/^git diff$/, "Просмотр изменений в Git"],
+  [/^git log$/, "Просмотр истории Git"],
+  [/^git fetch$/, "Получение изменений из Git"],
+  [/^git add$/, "Подготовка файлов к коммиту"],
+  [/^git commit$/, "Создание коммита"],
+  [/^git push$/, "Отправка изменений в Git"],
+  [/^(?:rg|grep)$/, "Поиск по коду"],
+  [/^ls$/, "Просмотр списка файлов"],
+  [/^find$/, "Поиск файлов"],
+  [/^pwd$/, "Проверка текущей папки"]
+];
+function activity(command) {
+  if (typeof command !== "string") return;
+  const first = command.trimStart().split(/[\r\n]/, 1)[0].replace(/^cd[ \t]+[\w./+-]+[ \t]*&&[ \t]*/, "").replace(/^git[ \t]+-C[ \t]+[\w./+-]+[ \t]+/, "git ");
+  const words = first.split(/[ \t]+/, 3);
+  while (words.length) {
+    const prefix = words.join(" ");
+    const label = activities.find(([pattern]) => pattern.test(prefix));
+    if (label) return label[1];
+    words.pop();
+  }
+}
+function stepText(step, failed) {
+  const file = step.file ? ` ${step.file}` : "";
+  if (step.tool === "bash" && !step.activity)
+    return failed ? "Ошибка при выполнении команды в терминале" : actions.get(step.tool);
+  const verb = { read: "прочитать", edit: "изменить", write: "записать" }[step.tool];
+  if (failed && verb) return `Не удалось ${verb} файл${file}`;
+  const label = step.activity ?? actions.get(step.tool);
+  return (failed ? `Ошибка: ${label[0].toLowerCase()}${label.slice(1)}` : label) + (step.tool === "grep" && step.file ? ` · ${step.file}` : file);
+}
 function assistantMetadata(entries) {
   const metadata = /* @__PURE__ */ new Map(), calls = /* @__PURE__ */ new Map();
   for (const entry2 of entries) {
     if (entry2.type === "message" && entry2.message?.role === "assistant" && Array.isArray(entry2.message.content)) {
       for (const part of entry2.message.content) {
         if (part.type !== "toolCall" || typeof part.id !== "string" || !part.id) continue;
-        calls.set(part.id, calls.has(part.id) ? null : toolStep(part.id, part.name, part.arguments));
+        const step = calls.has(part.id) ? null : toolStep(part.id, part.name, part.arguments);
+        if (step?.tool === "bash") step.activity = activity(part.arguments?.command);
+        calls.set(part.id, step);
       }
     }
     if (entry2.type === "custom" && entry2.customType === "bax.pi.assistant.meta" && typeof entry2.id === "string" && entry2.id && typeof entry2.data?.message_id === "string" && entry2.data.message_id) metadata.set(entry2.id, entry2.data);
@@ -601,8 +646,7 @@ function message(entry2, index, session, { metadata, calls } = {}) {
   if (m?.role === "toolResult") {
     const step = calls?.get(m.toolCallId);
     if (!step || step.tool !== m.toolName || typeof m.isError !== "boolean") return null;
-    const detail = step.file ?? step.command;
-    const text2 = (m.isError ? "Ошибка: " : "") + actions.get(step.tool) + (detail ? ` · ${detail}` : "");
+    const text2 = stepText(step, m.isError);
     return { id: index + 1, message_id: `pi:${session}:${entryID}`, kind: "tool", text: text2, created_at: entry2.timestamp };
   }
   if (!m || !remote && !["assistant", "user"].includes(m.role)) return null;

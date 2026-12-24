@@ -99,12 +99,39 @@ test('steps survive pagination by call ID without arguments, private paths or ou
   const entries = [calls,result('b','read'),result('a','read'),result('c','bash',true),
     result('d','read'),result('e','edit'),result('f','PRIVATE'),result(null,'read')];
   const rows = page(entries,0,20,'s');
-  assert.deepEqual(rows.map(x=>x.text), ['Чтение · Second.swift','Чтение · First.swift',
-    'Ошибка: Команда · git status','Чтение','Изменение · First.swift']);
+  assert.deepEqual(rows.map(x=>x.text), ['Прочитан файл Second.swift','Прочитан файл First.swift',
+    'Ошибка: проверка состояния Git','Прочитан файл','Изменён файл First.swift']);
   assert.ok(rows.every(x=>x.kind==='tool'));
   assert.ok(!JSON.stringify(rows).includes('PRIVATE'));
   assert.deepEqual(page(entries,rows[2].id,2,'s'),rows.slice(0,2));
   assert.deepEqual(page([calls,calls,result('a','read')],0,10,'s'),[]);
+});
+test('terminal steps use fixed activity names, never shell arguments, arbitrary program names or output', () => {
+  const cases = [
+    ['  python3 -m pytest PRIVATE', 'Запуск тестов Python'],
+    ['python3 -m py_compile PRIVATE', 'Проверка синтаксиса Python'],
+    ['node --test PRIVATE', 'Запуск тестов Node.js'],
+    ['node PRIVATE', 'Запуск Node.js'],
+    ['npm run build -- PRIVATE', 'Сборка проекта'],
+    ['git diff -- PRIVATE', 'Просмотр изменений в Git'],
+    ['rg PRIVATE', 'Поиск по коду'],
+    ['cd /PRIVATE && node --check PRIVATE', 'Проверка синтаксиса JavaScript'],
+    ['git -C PRIVATE log', 'Просмотр истории Git'],
+    ['git\ndiff PRIVATE', 'Выполнена команда в терминале'],
+    ['pytest-PRIVATE', 'Выполнена команда в терминале'],
+    ['PRIVATE=1 npm test', 'Выполнена команда в терминале'],
+    ['echo "git diff PRIVATE"', 'Выполнена команда в терминале'],
+    ['PRIVATE', 'Ошибка при выполнении команды в терминале', true],
+  ];
+  const entries = cases.flatMap(([command,,isError = false], i) => [
+    {type:'message',id:`a${i}`,message:{role:'assistant',content:[
+      {type:'toolCall', id:`c${i}`,name:'bash',arguments:{command}}]}},
+    {type:'message',id:`r${i}`,message:{role:'toolResult',toolName:'bash',toolCallId:`c${i}`,isError,content:'PRIVATE'}},
+  ]);
+  const rows = page(entries,0,20,'s');
+  assert.deepEqual(rows.map(x=>x.text), cases.map(([,text])=>text));
+  assert.equal(new Set(rows.map(x=>x.message_id)).size, cases.length);
+  assert.ok(!JSON.stringify(rows).includes('PRIVATE'));
 });
 test('history limits count conversation messages, not steps or notices', () => {
   const entries = [];
@@ -705,7 +732,7 @@ test(
     const running = received.flatMap(f => f.view?.steps ?? []).find(s => s.file === 'blocked.swift' && s.state === 'running');
     assert.ok(running?.id && running.tool === 'write');
     assert.ok(!JSON.stringify(running).includes('must not run'));
-    await wait(f => f.type === 'message' && f.kind === 'tool' && f.text === 'Ошибка: Запись · blocked.swift');
+    await wait(f => f.type === 'message' && f.kind === 'tool' && f.text === 'Не удалось записать файл blocked.swift');
     const fresh = (start) => (predicate) => wait((f, i) => i >= start && predicate(f));
     const begin = received.length,
       here = fresh(begin);
