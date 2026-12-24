@@ -1123,6 +1123,28 @@ test(
         ).length,
         1
       );
+    for (const type of ['subscribe', 'history']) {
+      const read = randomUUID();
+      send(type, {session, rid:read, history_format:'fast.v1'});
+      const done = await reopened(f => f.type === 'history.done' && f.history_rid === read);
+      assert.ok(received.some(f => f.type === 'caps' && f.supports.includes('history.fast.v1')));
+      assert.ok(!done.view.actions.includes('history.fast.v1'));
+      const rows = received.filter(f => f.type === 'message' && f.history_rid === read);
+      for (const original of [input, output]) {
+        const row = rows.find(f => f.message_id === original.message_id);
+        assert.ok(row?.media_id, 'fast page must not block on image bytes');
+        assert.ok(row.images.every(p => !('data' in p)));
+        const media = await reopened(f => f.type === 'history.images' && f.media_id === row.media_id);
+        assert.ok(received.indexOf(media) > received.indexOf(done));
+        assert.equal(media.message_id, row.message_id);
+        assert.equal(media.session, session);
+        assert.equal(media.rid, undefined);
+        assert.deepEqual(media.images, original.images);
+      }
+      assert.deepEqual(received.filter(f => f.history_rid === read).flatMap(f =>
+        f.type === 'history.tools' ? f.items.map(r=>r.message_id) : f.type === 'message' ? [f.message_id] : []),
+        received.filter(f => f.history_rid === check && f.type === 'message').map(f=>f.message_id));
+    }
     // The restarted SDK, not a mock controller: reads are scoped, non-generative,
     // and a manual compaction must leave a new native journal entry.
     const control = async (type, response, fields = {}) => {

@@ -52,6 +52,7 @@ for (const projectLocal of [false, true])
         'registration.js',
         'model-catalog.js',
         'relay.js',
+        'history.js',
         'voice.js',
         'conversation.js',
         'project.js',

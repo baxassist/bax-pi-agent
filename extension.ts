@@ -5,6 +5,7 @@ import {getSupportedThinkingLevels} from '@earendil-works/pi-ai/models';
 import {Type} from 'typebox';
 import manifest from './package.json';
 import {Relay} from './relay.js';
+import {sendHistory} from './history.js';
 import {bindingFile, load, parseRegistration, projectBindings, save, uuid} from './registration.js';
 import {Voice} from './voice.js';
 import {assistantMetadata, deliveredChoice, hasUnresolvedIntent, materialize, message, page, supports, task, taskContent, toolStep} from './conversation.js';
@@ -235,7 +236,7 @@ export default function (pi: ExtensionAPI) {
     ...supports,
     'sessions.list',
     'session.select', 'session.rename', 'session.close',
-    'session.view',
+    'session.view', 'history.fast.v1',
     'power.get',
     ...(power?.supported ? ['power.set'] : []),
   ];
@@ -529,6 +530,7 @@ export default function (pi: ExtensionAPI) {
       {triggerTurn: true, deliverAs: 'followUp'}
     );
   }
+  const reads = new WeakMap<WebSocket, number>();
   async function frame(f: any, reply: any): Promise<any> {
     const respond = (type: string, fields: Record<string, any> = {}) => {
       const sent = reply(type, {session, ...fields});
@@ -567,23 +569,39 @@ export default function (pi: ExtensionAPI) {
         f.session !== session)
     ) return reject('Разговор изменился. Откройте его заново.');
     if (f.type === 'subscribe' || f.type === 'history') {
-      if (f.type === 'subscribe') {
-        viewEnabled = true;
-        selection();
+      const socket = link?.ws, epoch = branchEpoch, selected = session;
+      if (!socket) return;
+      const fast = f.history_format === 'fast.v1';
+      if ('history_format' in f && (!fast || typeof f.rid !== 'string' || !uuid.test(f.rid)))
+        return reject('Нужны поддерживаемый формат истории и UUID чтения.');
+      const active = reads.get(socket) ?? 0;
+      if (active >= 4) return reject('Дождитесь загрузки предыдущих страниц.', 'busy');
+      reads.set(socket, active + 1);
+      try {
+        const subscribe = f.type === 'subscribe';
+        if (subscribe) {
+          viewEnabled = true;
+          selection();
+        }
+        const limit = Number.isSafeInteger(f.limit) ? Math.min(100, Math.max(1, f.limit)) : 50;
+        const entries = branch();
+        const rows = page(entries, subscribe ? 0 : f.before, limit, session);
+        // Live messages may arrive while awaiting socket space. Never rewind the cursor afterwards.
+        if (subscribe) cursor = entries.length;
+        await sendHistory({socket, rows, fast, rid: f.rid, reply: respond,
+          current: () => link?.ws === socket && branchEpoch === epoch && session === selected,
+          finish() {
+            if (subscribe) {
+              if (f.rid && streaming && prefix && !respond('delta', {...streaming, history_rid: f.rid, chunk: prefix})) return false;
+              card(true);
+              for (const m of [...later.values(), ...corrections.values()]) queued(m);
+            }
+            return respond('history.done', {history_rid: f.rid, view: snapshot(true)});
+          },
+        });
+      } finally {
+        reads.set(socket, reads.get(socket)! - 1);
       }
-      const limit = Number.isSafeInteger(f.limit) ? Math.min(100, Math.max(1, f.limit)) : 50;
-      const entries = branch();
-      for (const row of page(entries, f.type === 'history' ? f.before : 0, limit, session))
-        respond('message', {...row, history_rid: f.rid});
-      if (f.type === 'subscribe') {
-        cursor = entries.length;
-        // Only this subscriber should receive the pending prefix, not every
-        // open client, an older page or an unaddressed legacy reader.
-        if (f.rid && streaming && prefix) respond('delta', {...streaming, history_rid: f.rid, chunk: prefix});
-        card(true);
-        for (const m of [...later.values(), ...corrections.values()]) queued(m);
-      }
-      respond('history.done', {history_rid: f.rid, view: snapshot(true)});
       return;
     }
     switch (f.type) {

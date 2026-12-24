@@ -40,7 +40,7 @@ export class SessionView {
   snapshot({state, question, supports, run, queued, canRun}, force = false) {
     const actions = supports.filter(
       (a) =>
-        !['files.read.index', 'history.done', 'attachments', 'session.view', 'run.next'].includes(a) &&
+        !['files.read.index', 'history.done', 'history.fast.v1', 'attachments', 'session.view', 'run.next'].includes(a) &&
         (a !== 'cancel' || (run && state !== 'ready')) &&
         (a !== 'answer' || question) &&
         (a !== 'session.compact' || state === 'ready') &&
